@@ -2,6 +2,11 @@
 
 發布、裝置與服務的最新核對結果見[專案現況](CURRENT_STATUS.md)。以下保留各版實作與當次驗證結果。
 
+## 2026-12-01 Animetail WebView 對照
+
+- 使用者回報同一台 Samsung SM-S9360（Android 16、Android System WebView 157.0.8103.50）使用 Animetail `0.21.2.0-10009` 測試內建 WebView，未觀察到閃退。此次回報未記錄測試來源、頁面及具體操作。[Animetail 建置提交](https://github.com/Animetailapp/Animetail/commit/3b1014cf32b83b2c2d16e306e20ef8f8825baf21)
+- 核對回報的提交。Animetail 只有在同主機、主框架、目標網址與目前網址不同，且請求缺少要附加的來源標頭名稱時，才在回呼中同步呼叫 `loadUrl()`。它另外處理渲染程序退出。AniZen 0.6.1 在 `blob:http` 和 `intent://` 例外後就呼叫 `loadUrl()`。同一手機的結果支持優先檢查宿主導覽差異，具體觸發條件仍待比對。[Animetail 原始碼](https://github.com/Animetailapp/Animetail/blob/3b1014cf32b83b2c2d16e306e20ef8f8825baf21/app/src/main/java/eu/kanade/presentation/webview/WebViewScreenContent.kt#L173-L219) · [AniZen 原始碼](https://github.com/salmanbappi/AniZen/blob/v0.6.1/app/src/main/java/eu/kanade/presentation/webview/WebViewScreenContent.kt#L154-L173)
+
 ## 2026-11-30 AniZen 0.6.1 實機環境
 
 - 使用者回報手機已安裝 AniZen 0.6.1（724），GitHub 發布標籤與回報的 `4b73584c9` 相符。手機的 Android、WebView 與播放器版本見[專案現況](CURRENT_STATUS.md)。[發布提交](https://github.com/salmanbappi/AniZen/commit/4b73584c9d70c4ddc0ece0178b7cda5342d50675)
