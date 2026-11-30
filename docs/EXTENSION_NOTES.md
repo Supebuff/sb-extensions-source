@@ -2,6 +2,12 @@
 
 發布、裝置與服務的最新核對結果見[專案現況](CURRENT_STATUS.md)。以下保留各版實作與當次驗證結果。
 
+## 2026-11-30 AniZen 0.6.1 實機環境
+
+- 使用者回報手機已安裝 AniZen 0.6.1（724），GitHub 發布標籤與回報的 `4b73584c9` 相符。手機的 Android、WebView 與播放器版本見[專案現況](CURRENT_STATUS.md)。[發布提交](https://github.com/salmanbappi/AniZen/commit/4b73584c9d70c4ddc0ece0178b7cda5342d50675)
+- 0.5.220 與 0.6.1 的 `WebViewScreenContent.kt` 相同。舊版 X1hub 和木瓜都有經過導覽回呼中的 `loadUrl()` 後發生原生閃退的紀錄。0.6.1 仍待手機驗證。[新版導覽回呼](https://github.com/salmanbappi/AniZen/blob/v0.6.1/app/src/main/java/eu/kanade/presentation/webview/WebViewScreenContent.kt#L154-L173)
+- 舊首幀結果來自 AniZen 0.5.220 與 Scrapling 0.5.1。兩端均已升級，下一輪同片量測反映整體差異。若要歸因於單一升級，需控制另一端版本。
+
 ## 2026-11-30 Scrapling 0.5.2
 
 - Python 網關鎖定 Scrapling 0.5.2。網關使用 `AsyncStealthySession` 啟動 Chrome 和載入頁面，這次發布調整的 Spider 分頁、HTTP 上傳及自訂執行檔參數均未用於網關。[Scrapling 0.5.2 發布說明](https://github.com/D4Vinci/Scrapling/releases/tag/v0.5.2)
