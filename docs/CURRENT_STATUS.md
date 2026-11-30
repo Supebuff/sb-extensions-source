@@ -1,6 +1,6 @@
 # 專案現況
 
-最後核對於 **2026-11-18 23:33（Asia/Taipei）**。相容基準為 AniZen 0.5.220、Android 16。
+手機實測於 **2026-11-18（Asia/Taipei）**，相容基準為 AniZen 0.5.220、Android 16。Windows 網關於 **2026-11-30** 更新。
 
 ## 已發布與目前環境
 
@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | X1hub | **16.6**（版號代碼 6）已發布，本次 ADB 查驗也確認手機已安裝 16.6。Scrapling 模式會合併同一影片的取頁請求，開播可重用 20 秒內的播放資料。 | [APK](https://raw.githubusercontent.com/Supebuff/sb-extensions-source/repo/apk/aniyomi-all.x1hub-v16.6-release.apk) · [PR #5](https://github.com/Supebuff/sb-extensions-source/pull/5) · [來源說明](../src/all/x1hub/README.md) |
 | 木瓜 | 套件庫發布 **16.6**。 | [來源說明](../src/zh/mugua/README.md) |
-| Scrapling 網關 | Windows 服務以日常模式背景執行。本次電腦直接呼叫 `/healthz` 回傳 `status: ok`、`api: 1`。實機量測完成後已關閉分段記錄。 | [網關操作說明](../services/challenge-gateway/README.md) |
+| Scrapling 網關 | Windows 日常服務使用 **Scrapling 0.5.2**，`/healthz` 回傳 `status: ok`、`api: 1`。 | [網關操作說明](../services/challenge-gateway/README.md) |
 | 共用 Kotlin 用戶端 | X1hub 已接入頁面、圖片票證與 MP4 票證。其他來源尚未接入。 | [共用模組](../lib/challenge-gateway/) |
 | 專案技能 | 已加入 Scrapling Official 0.5.1、Gradle Best Practices 1.0.1，以及可透過 ADB 收集手機日誌的診斷 Skill。Synaptic 1.2.0 專用 MCP 可查詢本專案。 | [PR #4](https://github.com/Supebuff/sb-extensions-source/pull/4) · [診斷操作](../.agents/skills/gateway-and-streaming-diagnostics/references/measurement.md) |
 
