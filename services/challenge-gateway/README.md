@@ -86,4 +86,4 @@ Android 用戶端測試為 `:lib:challenge-gateway:testDebugUnitTest`；X1hub／
 
 同日效能修正的小樣本：修正前兩段 1 KiB Range 約 4688／5422 ms，修正後約 1125／625 ms；四張圖片整批分別約 1531／1672 ms，沒有觀察到一般圖片批次明顯加速。來源網路與快取會影響耗時，不能把這組結果當成固定加速比例或手機首幀時間；圖片改動主要避免取消重建會話及跨工作互相等待。此更新只改電腦服務，沿用 API v1、原金鑰及 X1hub 16.5，需重啟服務載入。
 
-Scrapling 介面依據：[0.5.1 瀏覽器文件](https://github.com/D4Vinci/Scrapling/blob/bc602488b44e978da3266841e913af17577ec0fd/docs/fetching/stealthy.md)。原先比較與裝置回報見 [評估紀錄](../../docs/X1HUB_CLOUDFLARE_OPTIONS.md)。
+Scrapling 介面依據：[0.5.2 瀏覽器文件](https://github.com/D4Vinci/Scrapling/blob/v0.5.2/docs/fetching/stealthy.md)。原先比較與裝置回報見 [評估紀錄](../../docs/X1HUB_CLOUDFLARE_OPTIONS.md)。

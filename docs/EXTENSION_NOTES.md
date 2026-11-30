@@ -2,6 +2,12 @@
 
 發布、裝置與服務的最新核對結果見[專案現況](CURRENT_STATUS.md)。以下保留各版實作與當次驗證結果。
 
+## 2026-11-30 Scrapling 0.5.2
+
+- Python 網關鎖定 Scrapling 0.5.2。網關使用 `AsyncStealthySession` 啟動 Chrome 和載入頁面，這次發布調整的 Spider 分頁、HTTP 上傳及自訂執行檔參數均未用於網關。[Scrapling 0.5.2 發布說明](https://github.com/D4Vinci/Scrapling/releases/tag/v0.5.2)
+- 舊虛擬環境所依賴的 Python 路徑已不存在。以本機 Python 3.12 重建獨立環境，驗證套件相依性、Chrome 會話啟動及 26 項網關離線測試。日常服務沿用私有設定，API v1 健康檢查成功。
+- 電腦端實站抽查成功取得 X1hub 最新列表、2 張縮圖及同一影片的起始和位移後各 1 KiB（HTTP 206）。手機首幀及真實網站驗證仍待實測。
+
 ## 2026-11-18：X1hub 16.6 共用影片頁
 
 - 16.5 手機實測涵蓋 Android 16、AniZen 0.5.220 的熱門、最新、縮圖與 MPV 首幀。同一部 720p 影片短間隔開播兩次，播放前的取頁為 6.61／6.27 秒，MPV 載入到首幀為 4.54／4.11 秒。當時轉址快取已降低影片 Range 首塊等待，仍需重抓影片頁。
