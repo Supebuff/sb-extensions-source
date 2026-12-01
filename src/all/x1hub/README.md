@@ -3,7 +3,7 @@
 - 網站：<https://www.x1hub.com/>
 - 語言：`all`。網站介面主要為英文，影片標題包含中文、日文及英文；不保證影片有字幕。
 - 成人來源：`isNsfw = true`。目前版本為 `16.7`，套件 ID 為 `eu.kanade.tachiyomi.animeextension.all.x1hub`。
-- 相容目標：AniZen 0.5.220；沿用本倉庫 v16 來源介面及宿主提供的依賴。
+- 來源介面沿用本倉庫 extensions-lib v16 及宿主提供的依賴，目前以 Animiru／Animetail 為主要驗證目標。新版實機結果見專案現況，既有 AniZen 量測保留作歷史參考。
 
 已確認的發布與手機實測範圍見[專案現況](../../../docs/CURRENT_STATUS.md)。
 
