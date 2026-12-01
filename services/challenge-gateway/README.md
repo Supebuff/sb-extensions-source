@@ -25,7 +25,7 @@ C:\path\gateway-venv\Scripts\python.exe -m pip install -r services\challenge-gat
 & .\services\challenge-gateway\Show-Connection.ps1 -StateDirectory C:\path\gateway-private
 ```
 
-服務位址留空即使用原有直連流程；已填位址但連線或驗證失敗會明確報錯，不會悄悄退回手機直連或回傳空列表。金鑰不會傳給來源網站。切換位址／模式後重新整理列表及詳情；已儲存的舊縮圖網址不會立即重寫。網關模式的服務端間隔為 0.5 秒；原有「同一主機請求間隔」設定只控制手機直連。
+X1hub 16.7 起優先手機直連，已填位址與金鑰的服務作為備援。直連遇到可恢復的讀取、驗證或解析失敗時，該次操作才使用網關。404、一般 4xx、429、網站要求的冷卻與取消直接保留原結果。備援失敗會明確報錯。16.4–16.6 在填入位址後直接使用網關。切換版本或設定後重新整理列表及詳情，以更新已儲存的縮圖網址。網關的服務端間隔為 0.5 秒，來源的「同一主機請求間隔」設定控制手機直連頁面。
 
 16.5 用戶端遇到可辨識的 TCP 失敗／重設／過早關閉時，對讀取頁面及無持久副作用的票證建立最多額外嘗試一次，等待 350 毫秒後使用新連線池。這不會重送影片串流、慢速瀏覽器讀取或 HTTP 錯誤回應，也不會把取消當成可重試錯誤。持續失敗會顯示去除敏感資訊的分類代碼：`HTTP_BLOCKED`（明文政策）、`ACCESS_DENIED`（系統權限）、`DNS_FAILED`、`TLS_FAILED`、`NO_ROUTE`、`HTTP_PROTOCOL`、`TIMEOUT`、`CONNECT_FAILED`、`CONNECTION_CLOSED`、`CONNECTION_RESET` 或 `IO_FAILED`。單次恢復的回歸測試涵蓋真實 TCP 中斷、票證 POST 重播、嘗試次數上限、敏感訊息隔離及重試前／進行中的取消。
 

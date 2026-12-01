@@ -151,6 +151,12 @@ class NetworkTest {
     }
 
     @Test
+    fun successfulHttpChallengeIsReportedAsAFailure() = runBlocking {
+        val http = http { chain -> response(chain, 200).newBuilder().header("cf-mitigated", "challenge").build() }
+        expectIOException { http.get("https://site.test/", headers).close() }
+    }
+
+    @Test
     fun redirectLoopsAreBoundedAndHttpErrorsAreSurfaced() = runBlocking {
         val calls = AtomicInteger()
         val http = http { chain ->

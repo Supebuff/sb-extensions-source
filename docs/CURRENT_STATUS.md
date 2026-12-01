@@ -10,7 +10,7 @@
 | AniZen | **0.6.1**（版號代碼 724，`4b73584c9`，建置於 2026-11-27 18:35:56 UTC）。 | [AniZen 0.6.1](https://github.com/salmanbappi/AniZen/releases/tag/v0.6.1) |
 | Animetail 測試版 | **0.21.2.0-10009**（版號代碼 144，`3b1014cf3`）。使用者回報這次操作 WebView 時未出現閃退。 | [Animetail 建置提交](https://github.com/Animetailapp/Animetail/commit/3b1014cf32b83b2c2d16e306e20ef8f8825baf21) |
 | WebView 與播放器 | Android System WebView **157.0.8103.50**。MPV `6764488`、libplacebo `v7.349.0`、FFmpeg `n7.1`。 | 使用者回報 |
-| X1hub | **16.6**（版號代碼 6）已發布，本次 ADB 查驗也確認手機已安裝 16.6。Scrapling 模式會合併同一影片的取頁請求，開播可重用 20 秒內的播放資料。 | [APK](https://raw.githubusercontent.com/Supebuff/sb-extensions-source/repo/apk/aniyomi-all.x1hub-v16.6-release.apk) · [PR #5](https://github.com/Supebuff/sb-extensions-source/pull/5) · [來源說明](../src/all/x1hub/README.md) |
+| X1hub | **16.7**（版號代碼 7）改為直連優先，已設定的 Scrapling 服務作為頁面、縮圖及開播前媒體解析的備援。手機最近一次 ADB 版本核對為 16.6，16.7 待實機驗證。 | [APK](https://raw.githubusercontent.com/Supebuff/sb-extensions-source/repo/apk/aniyomi-all.x1hub-v16.7-release.apk) · [來源說明](../src/all/x1hub/README.md) |
 | 木瓜 | 套件庫發布 **16.6**。 | [來源說明](../src/zh/mugua/README.md) |
 | Scrapling 網關 | Windows 日常服務使用 **Scrapling 0.5.2**，`/healthz` 回傳 `status: ok`、`api: 1`。 | [網關操作說明](../services/challenge-gateway/README.md) |
 | 共用 Kotlin 用戶端 | X1hub 已接入頁面、圖片票證與 MP4 票證。其他來源尚未接入。 | [共用模組](../lib/challenge-gateway/) |
@@ -30,7 +30,8 @@
 
 ## 尚待確認
 
-- **WebView 閃退。** Animetail 測試版在同一台手機及同一版 WebView 未觀察到閃退。AniZen 0.6.1 仍保留舊版閃退堆疊中的 `loadUrl()` 呼叫，待用同一來源與操作確認兩個宿主的差異。[AniZen 0.6.1](https://github.com/salmanbappi/AniZen/blob/v0.6.1/app/src/main/java/eu/kanade/presentation/webview/WebViewScreenContent.kt#L154-L173) · [Animetail 導覽回呼](https://github.com/Animetailapp/Animetail/blob/3b1014cf32b83b2c2d16e306e20ef8f8825baf21/app/src/main/java/eu/kanade/presentation/webview/WebViewScreenContent.kt#L173-L208)
+- **目前測試目標。** 使用者指定以 Animiru、Animetail 為主要相容與測試目標。Animetail 測試版在同一台手機及同一版 WebView 未觀察到閃退，AniZen 的 WebView 議題暫時擱置。
+- **直連與備援。** 16.7 待在 Animiru／Animetail 確認直連正常時的列表、縮圖與首幀時間，以及直連失敗後的備援、取消和網關離線提示。
 - **部分影片開播慢。** 0.5.220 的同片樣本從 MPV 開始載入到首幀約 38–41 秒。待用 AniZen 0.6.1 和 Scrapling 0.5.2，以同一部影片、同一畫質重測。
 - **持續使用。** 分頁、閒置後返回、快速捲動取消縮圖、換畫質、續播、下載、外部播放器與長時間播放仍待逐項確認。
 - **連線失敗與切網路。** 16.6 首次載入最新列表曾出現 `IO_FAILED`，手動重試成功。根因仍待確認。手機切換網路或經私人 VPN 連網關仍待實測。
