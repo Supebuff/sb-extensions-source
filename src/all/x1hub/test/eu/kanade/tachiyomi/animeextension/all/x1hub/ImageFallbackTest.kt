@@ -38,6 +38,23 @@ class ImageFallbackTest {
     }
 
     @Test
+    fun disabledBackupLeavesLargeDirectImagesAvailableAndCanBeEnabledLater() {
+        var enabled = false
+        val size = 8 * 1024 * 1024 + 1
+        val backup = client { response(it, 200, "image/jpeg") }
+        val interceptor = ImageFallbackInterceptor("site.test", backup, enabled = { enabled }) { _, _ ->
+            "http://127.0.0.1/asset"
+        }
+        val source = OkHttpClient.Builder().addInterceptor(interceptor).addInterceptor { chain ->
+            response(chain, 200, "image/jpeg").newBuilder()
+                .body(ByteArray(size).toResponseBody("image/jpeg".toMediaType())).build()
+        }.build().also { clients += it }
+        source.newCall(request).execute().use { assertEquals(size.toLong(), it.body.contentLength()) }
+        enabled = true
+        source.newCall(request).execute().use { assertEquals("image", it.body.string()) }
+    }
+
+    @Test
     fun successfulImagesAndOtherRequestsDoNotContactBackup() {
         val source = source({ response(it, 200, "image/jpeg") }) { _, _ -> error("Backup must not run") }
         source.newCall(request).execute().use { assertEquals("image", it.body.string()) }
@@ -175,7 +192,7 @@ class ImageFallbackTest {
         direct: (Interceptor.Chain) -> Response,
         backup: OkHttpClient = client { error("Backup must not download") },
         ticket: suspend (Request, IOException) -> String,
-    ) = OkHttpClient.Builder().addInterceptor(ImageFallbackInterceptor("site.test", backup, ticket))
+    ) = OkHttpClient.Builder().addInterceptor(ImageFallbackInterceptor("site.test", backup, ticket = ticket))
         .addInterceptor { direct(it) }.build().also { clients += it }
 
     private fun response(chain: Interceptor.Chain, code: Int, type: String): Response =

@@ -23,6 +23,7 @@ import kotlin.coroutines.resumeWithException
 internal class ImageFallbackInterceptor(
     private val host: String,
     private val transport: OkHttpClient,
+    private val enabled: () -> Boolean = { true },
     private val ticket: suspend (Request, IOException) -> String,
 ) : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response {
@@ -30,7 +31,8 @@ internal class ImageFallbackInterceptor(
         if (
             request.method != "GET" || request.url.host != host ||
             !request.url.encodedPath.startsWith("/contents/videos") ||
-            request.url.encodedPath.substringAfterLast('.').lowercase() !in IMAGE_EXTENSIONS
+            request.url.encodedPath.substringAfterLast('.').lowercase() !in IMAGE_EXTENSIONS ||
+            !enabled()
         ) {
             return chain.proceed(request)
         }
