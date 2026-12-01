@@ -2,10 +2,10 @@
   {
     "name": "Aniyomi: X1hub",
     "pkg": "eu.kanade.tachiyomi.animeextension.all.x1hub",
-    "apk": "aniyomi-all.x1hub-v16.6-release.apk",
+    "apk": "aniyomi-all.x1hub-v16.7-release.apk",
     "lang": "all",
-    "code": 6,
-    "version": "16.6",
+    "code": 7,
+    "version": "16.7",
     "nsfw": 1,
     "contentWarning": 2,
     "extensionLib": "16",
