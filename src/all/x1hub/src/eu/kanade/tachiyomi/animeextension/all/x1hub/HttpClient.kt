@@ -57,10 +57,11 @@ internal class HttpClient(
                 }
                 request = builder.build()
             } else {
-                if (response.isSuccessful) return response
+                if (response.isSuccessful && response.header("cf-mitigated") != "challenge") return response
                 val status = response.code
                 response.close()
-                throw IOException("網站回應 HTTP $status，請稍後再試。")
+                if (status in 200..299) throw IOException("網站要求完成驗證。")
+                throw HttpStatusException(status)
             }
         }
         throw IOException("網站重新導向次數過多。")

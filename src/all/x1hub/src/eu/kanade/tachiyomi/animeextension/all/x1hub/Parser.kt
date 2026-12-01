@@ -13,6 +13,7 @@ internal object Parser {
     data class Stream(val url: String, val label: String)
 
     fun listing(html: String, pageUrl: String): Listing {
+        rejectChallenge(html)
         val document = Jsoup.parse(html, pageUrl)
         // An empty search renders a separate recommendation list, not an empty video list.
         if (document.selectFirst(".list_videos h2")?.text()?.contains("couldn't find any matches", ignoreCase = true) == true) {
@@ -60,6 +61,7 @@ internal object Parser {
     }
 
     fun details(html: String, pageUrl: String): Details {
+        rejectChallenge(html)
         val document = Jsoup.parse(html, pageUrl)
         val title = document.selectFirst("h1")?.text()?.takeIf { it.isNotBlank() }
             ?: throw IOException("找不到影片詳情，影片可能已移除。")
@@ -73,6 +75,7 @@ internal object Parser {
     }
 
     fun streams(html: String, pageUrl: String): List<Stream> {
+        rejectChallenge(html)
         val script = FLASHVARS.find(html)?.groupValues?.get(1)
             ?: throw IOException("找不到公開播放資訊，請在 WebView 確認影片是否可用。")
         val fields = FIELD.findAll(script).associate { it.groupValues[1] to unescape(it.groupValues[3]) }
@@ -90,6 +93,12 @@ internal object Parser {
         }.distinctBy { it.url }.sortedByDescending { RESOLUTION.find(it.label)?.groupValues?.get(1)?.toIntOrNull() ?: 0 }
         if (streams.isEmpty()) throw IOException("沒有公開可用的畫質，影片可能需要登入或已移除。")
         return streams
+    }
+
+    private fun rejectChallenge(html: String) {
+        if (html.contains("window._cf_chl_opt") || html.contains("id=\"challenge-form\"") || html.contains("id='challenge-form'")) {
+            throw IOException("網站要求完成驗證。")
+        }
     }
 
     // KVS function/0 permutes the first 32 hash characters; the suffix and query must stay intact.

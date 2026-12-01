@@ -19,10 +19,12 @@ import keiyoushi.utils.addEditTextPreference
 import okhttp3.CacheControl
 import okhttp3.Headers
 import okhttp3.OkHttpClient
+import okhttp3.CookieJar
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
 import java.io.IOException
 import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
 
 class X1hub : Source() {
     override val name = "X1hub"
@@ -35,7 +37,20 @@ class X1hub : Source() {
     })
     private val http by lazy { HttpClient(client, policy) }
     // Independent transport: host Cloudflare interceptors/cookies must not touch the gateway.
-    private val gatewayTransport by lazy { OkHttpClient() }
+    private val gatewayTransport by lazy {
+        OkHttpClient.Builder().cookieJar(CookieJar.NO_COOKIES)
+            .followRedirects(false).followSslRedirects(false)
+            .connectTimeout(10, TimeUnit.SECONDS).readTimeout(100, TimeUnit.SECONDS)
+            .callTimeout(110, TimeUnit.SECONDS).build()
+    }
+    override val client: OkHttpClient by lazy {
+        super.client.newBuilder().apply {
+            interceptors().add(0, ImageFallbackInterceptor(baseUrl.toHttpUrl().host, gatewayTransport) { request, error ->
+                val service = currentGateway()?.service ?: throw error
+                service.assets(listOf(request.url.toString()), "image", "$baseUrl/").single()
+            })
+        }.build()
+    }
     private class GatewaySession(val endpoint: String, val keyDigest: ByteArray, val service: ChallengeGateway) {
         val videoPages = VideoPages { url ->
             service.page(url).use { response -> VideoPage(response.body.string(), response.request.url.toString()) }
@@ -65,16 +80,13 @@ class X1hub : Source() {
         }
     }
 
-    private fun gateway(): ChallengeGateway? = currentGateway()?.service
+    private suspend fun <T> withGateway(direct: suspend () -> T, backup: suspend (GatewaySession) -> T): T =
+        DirectFallback.load(direct) { error -> backup(currentGateway() ?: throw error) }
 
-    private suspend fun page(url: String) = gateway()?.page(url) ?: http.get(url, headers)
-
-    private suspend fun thumbnails(urls: List<String?>, referer: String, service: ChallengeGateway? = gateway()): List<String?> {
-        if (service == null) return urls
-        val originals = urls.filterNotNull().distinct()
-        val converted = originals.zip(service.assets(originals, "image", referer)).toMap()
-        return urls.map { converted[it] }
-    }
+    private suspend fun <T> readPage(url: String, read: (String, String) -> T): T = withGateway(
+        direct = { http.get(url, headers).use { read(it.body.string(), it.request.url.toString()) } },
+        backup = { session -> session.service.page(url).use { read(it.body.string(), it.request.url.toString()) } },
+    )
     private val pages = object : LinkedHashMap<String, MutableMap<Int, String>>(16, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, MutableMap<Int, String>>?): Boolean = size > 16
     }
@@ -99,21 +111,18 @@ class X1hub : Source() {
         val url = synchronized(pages) {
             if (page == 1) firstPage else pages[firstPage]?.get(page)
         } ?: throw IOException("分頁記錄已過期，請重新整理列表後再試。")
-        val result = page(url).use { response ->
-            Parser.listing(response.body.string(), response.request.url.toString())
-        }
+        val result = readPage(url, Parser::listing)
         synchronized(pages) {
             if (page == 1) pages.remove(firstPage)
             val listingPages = pages.getOrPut(firstPage) { mutableMapOf() }
             if (result.next != null) listingPages[page + 1] = result.next else listingPages.remove(page + 1)
         }
-        val covers = thumbnails(result.items.map { it.thumbnail }, url)
         return AnimesPage(
-            result.items.mapIndexed { index, item ->
+            result.items.map { item ->
                 SAnime.create().apply {
                     title = item.title
                     setUrlWithoutDomain(item.url)
-                    thumbnail_url = covers[index]
+                    thumbnail_url = item.thumbnail
                     fetch_type = FetchType.Episodes
                 }
             },
@@ -125,19 +134,18 @@ class X1hub : Source() {
 
     override suspend fun getAnimeDetails(anime: SAnime): SAnime {
         val sourceUrl = absoluteUrl(anime.url)
-        val session = currentGateway()
-        val details = if (session != null) {
-            session.videoPages.details(sourceUrl).details.getOrThrow()
-        } else {
-            http.get(sourceUrl, headers).use { response ->
-                Parser.details(response.body.string(), response.request.url.toString())
-            }
-        }
-        val cover = thumbnails(listOf(details.thumbnail), sourceUrl, session?.service).first()
+        val details = withGateway(
+            direct = {
+                http.get(sourceUrl, headers).use { response ->
+                    Parser.details(response.body.string(), response.request.url.toString())
+                }
+            },
+            backup = { session -> session.videoPages.details(sourceUrl).details.getOrThrow() },
+        )
         return SAnime.create().apply {
             url = anime.url
             title = details.title
-            thumbnail_url = cover ?: anime.thumbnail_url
+            thumbnail_url = details.thumbnail ?: anime.thumbnail_url
             genre = details.genres.joinToString(", ")
             description = details.description
             status = SAnime.COMPLETED
@@ -169,31 +177,50 @@ class X1hub : Source() {
     override suspend fun getVideoList(episode: SEpisode): List<Video> = videos(episode.url)
 
     override suspend fun resolveVideo(video: Video): Video {
-        if (gateway()?.ownsAsset(video.videoUrl) == true) return video
-        val media = MediaResolver(http).resolve(video.videoUrl, video.headers ?: headers)
-        return video.copy(videoUrl = media.url, headers = media.headers)
+        if (video.videoUrl.toHttpUrl().encodedPath == "/v1/sites/x1hub/asset") {
+            if (currentGateway()?.service?.ownsAsset(video.videoUrl) == true) return video
+            throw IOException("網關設定已變更，請重新開啟影片。")
+        }
+        return withGateway(
+            direct = {
+                val media = MediaResolver(http).resolve(video.videoUrl, video.headers ?: headers)
+                video.copy(videoUrl = media.url, headers = media.headers)
+            },
+            backup = { session ->
+                val referer = video.headers?.get("Referer")?.toHttpUrl()
+                    ?.takeIf { it.host == baseUrl.toHttpUrl().host && it.encodedPath.startsWith("/videos/") }
+                    ?: throw IOException("請重新開啟影片以使用 Scrapling 備援。")
+                gatewayVideos(session, referer.toString()).firstOrNull { it.videoTitle == video.videoTitle }
+                    ?: throw IOException("備援來源的畫質已變更，請重新選擇影片。")
+            },
+        )
+    }
+
+    private suspend fun gatewayVideos(session: GatewaySession, sourceUrl: String): List<Video> {
+        val page = session.videoPages.playback(sourceUrl)
+        val streams = page.streams.getOrThrow()
+        val urls = session.service.assets(streams.map { it.url }, "media", page.url)
+        return streams.mapIndexed { index, stream ->
+            Video(videoUrl = urls[index], videoTitle = stream.label, headers = Headers.EMPTY, preferred = index == 0)
+        }
     }
 
     private suspend fun videos(url: String): List<Video> {
         val sourceUrl = absoluteUrl(url)
-        val session = currentGateway()
-        if (session != null) {
-            val page = session.videoPages.playback(sourceUrl)
-            val streams = page.streams.getOrThrow()
-            val urls = session.service.assets(streams.map { it.url }, "media", page.url)
-            return streams.mapIndexed { index, stream ->
-                Video(videoUrl = urls[index], videoTitle = stream.label, headers = Headers.EMPTY, preferred = index == 0)
-            }
-        }
-        return http.get(sourceUrl, headers, CacheControl.FORCE_NETWORK).use { response ->
-            val pageUrl = response.request.url.toString()
-            val videoHeaders = headers.newBuilder().set("Referer", pageUrl).apply {
-                response.requestOnWire.header("User-Agent")?.let { set("User-Agent", it) }
-            }.build()
-            Parser.streams(response.body.string(), pageUrl).mapIndexed { index, stream ->
-                Video(videoUrl = stream.url, videoTitle = stream.label, headers = videoHeaders, preferred = index == 0)
-            }
-        }
+        return withGateway(
+            direct = {
+                http.get(sourceUrl, headers, CacheControl.FORCE_NETWORK).use { response ->
+                    val pageUrl = response.request.url.toString()
+                    val videoHeaders = headers.newBuilder().set("Referer", pageUrl).apply {
+                        response.requestOnWire.header("User-Agent")?.let { set("User-Agent", it) }
+                    }.build()
+                    Parser.streams(response.body.string(), pageUrl).mapIndexed { index, stream ->
+                        Video(videoUrl = stream.url, videoTitle = stream.label, headers = videoHeaders, preferred = index == 0)
+                    }
+                }
+            },
+            backup = { session -> gatewayVideos(session, sourceUrl) },
+        )
     }
 
     override fun getFilterList(): AnimeFilterList = AnimeFilterList(
@@ -208,10 +235,10 @@ class X1hub : Source() {
             "• 熱門、最新、關鍵字搜尋及分頁。\n" +
                 "• 常用分類：搜尋文字留空時套用。\n" +
                 "• 影片詳情、分類／標籤及單集播放。\n" +
-                "• 公開 MP4 畫質：Scrapling 模式短時間沿用剛取得的播放資訊，排除登入跳轉。\n" +
+                "• 公開 MP4 畫質：排除登入跳轉，Scrapling 備援短時間沿用剛取得的播放資訊。\n" +
                 "• 選定畫質後解析最終媒體網址，減少播放經過網站驗證入口。\n" +
                 "• 網站頁面請求間隔與限流冷卻。\n" +
-                "• 選用 Scrapling 服務取得頁面、縮圖及影片；電腦需在線。",
+                "• 優先手機直連；失敗時使用已設定的 Scrapling 備援。使用備援時電腦需在線。",
         )
         screen.addListPreference(
             key = PREF_INTERVAL,
@@ -225,7 +252,7 @@ class X1hub : Source() {
             key = PREF_GATEWAY,
             default = "",
             title = "Scrapling 服務位址",
-            summary = "留空使用手機直連；設定後頁面、縮圖及影片經服務取得，電腦需保持在線。",
+            summary = "優先手機直連；失敗時才使用此服務。留空停用備援，使用備援時電腦需在線。",
             dialogMessage = "例如 http://192.168.0.70:8787；行動數據需使用可連到電腦的私有網路或 HTTPS 位址。",
             validate = { it.isBlank() || runCatching { ChallengeGateway.validateEndpoint(it) }.isSuccess },
             validationMessage = { "請填入 HTTPS 或私有網路的完整服務位址，不含路徑。" },
