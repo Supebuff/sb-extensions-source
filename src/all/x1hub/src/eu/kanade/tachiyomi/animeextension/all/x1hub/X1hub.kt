@@ -45,7 +45,10 @@ class X1hub : Source() {
     }
     override val client: OkHttpClient by lazy {
         super.client.newBuilder().apply {
-            interceptors().add(0, ImageFallbackInterceptor(baseUrl.toHttpUrl().host, gatewayTransport) { request, error ->
+            interceptors().add(0, ImageFallbackInterceptor(
+                baseUrl.toHttpUrl().host, gatewayTransport,
+                enabled = { preferences.getString(PREF_GATEWAY, "").orEmpty().isNotBlank() },
+            ) { request, error ->
                 val service = currentGateway()?.service ?: throw error
                 service.assets(listOf(request.url.toString()), "image", "$baseUrl/").single()
             })
