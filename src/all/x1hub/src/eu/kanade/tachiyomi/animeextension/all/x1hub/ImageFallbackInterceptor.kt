@@ -27,7 +27,11 @@ internal class ImageFallbackInterceptor(
 ) : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response {
         val request = chain.request()
-        if (request.method != "GET" || request.url.host != host || !request.url.encodedPath.startsWith("/contents/videos")) {
+        if (
+            request.method != "GET" || request.url.host != host ||
+            !request.url.encodedPath.startsWith("/contents/videos") ||
+            request.url.encodedPath.substringAfterLast('.').lowercase() !in IMAGE_EXTENSIONS
+        ) {
             return chain.proceed(request)
         }
         return try {
@@ -58,7 +62,10 @@ internal class ImageFallbackInterceptor(
                                 response.close()
                                 throw IOException("縮圖回傳了非圖片內容。")
                             }
-                            response
+                            response.use {
+                                val bytes = readBody(it)
+                                it.newBuilder().body(bytes.toResponseBody(it.body.contentType())).build()
+                            }
                         },
                         backup = { error -> download(request, ticket(request, error)) },
                     )
@@ -85,13 +92,7 @@ internal class ImageFallbackInterceptor(
                     val result = response.use {
                         val type = it.body.contentType()
                         if (!it.isSuccessful || type?.type != "image") throw IOException("Scrapling 未回傳可用的縮圖。")
-                        val source = it.body.source()
-                        val buffer = Buffer()
-                        while (buffer.size <= MAX_BYTES && source.read(buffer, minOf(8192, MAX_BYTES + 1 - buffer.size)) != -1L) {
-                            // Read at most the limit plus one byte before closing the response.
-                        }
-                        if (buffer.size > MAX_BYTES) throw IOException("縮圖超過大小限制。")
-                        val bytes = buffer.readByteArray()
+                        val bytes = readBody(it)
                         Response.Builder().request(original).protocol(it.protocol).code(200).message("OK")
                             .header("Content-Type", type.toString()).header("Cache-Control", "no-store")
                             .body(bytes.toResponseBody(type)).build()
@@ -104,7 +105,18 @@ internal class ImageFallbackInterceptor(
         })
     }
 
+    private fun readBody(response: Response): ByteArray {
+        val source = response.body.source()
+        val buffer = Buffer()
+        while (buffer.size <= MAX_BYTES && source.read(buffer, minOf(8192, MAX_BYTES + 1 - buffer.size)) != -1L) {
+            // A complete image is needed before a failed direct body can be replaced safely.
+        }
+        if (buffer.size > MAX_BYTES) throw IOException("縮圖超過大小限制。")
+        return buffer.readByteArray()
+    }
+
     private companion object {
         const val MAX_BYTES = 8L * 1024 * 1024
+        val IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp", "gif", "avif")
     }
 }

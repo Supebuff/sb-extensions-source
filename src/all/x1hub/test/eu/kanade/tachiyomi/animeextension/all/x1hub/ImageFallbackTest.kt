@@ -8,7 +8,12 @@ import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
+import okhttp3.ResponseBody
 import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
+import okio.Source
+import okio.Timeout
+import okio.buffer
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -38,6 +43,7 @@ class ImageFallbackTest {
         source.newCall(request).execute().use { assertEquals("image", it.body.string()) }
         source.newCall(request.newBuilder().url("https://other.test/contents/videos/1.jpg").build()).execute().close()
         source.newCall(request.newBuilder().url("https://site.test/videos/1/").build()).execute().close()
+        source.newCall(request.newBuilder().url("https://site.test/contents/videos/1/video.mp4").build()).execute().close()
     }
 
     @Test
@@ -59,6 +65,27 @@ class ImageFallbackTest {
             assertEquals("image", it.body.string())
         }
         assertEquals(1, tickets.get())
+    }
+
+    @Test
+    fun brokenDirectImageBodyIsClosedAndReplacedBeforeDelivery() {
+        var closed = false
+        val broken = object : ResponseBody() {
+            override fun contentType() = "image/jpeg".toMediaType()
+            override fun contentLength() = -1L
+            private val input = object : Source {
+                override fun read(sink: Buffer, byteCount: Long): Long = throw IOException("connection reset")
+                override fun timeout() = Timeout.NONE
+                override fun close() { closed = true }
+            }.buffer()
+            override fun source() = input
+        }
+        val backup = client { response(it, 200, "image/jpeg") }
+        val source = source({ response(it, 200, "image/jpeg").newBuilder().body(broken).build() }, backup) { _, _ ->
+            "http://127.0.0.1/asset"
+        }
+        source.newCall(request).execute().use { assertEquals("image", it.body.string()) }
+        assertTrue(closed)
     }
 
     @Test
