@@ -17,6 +17,7 @@ tapmoc = "0.4.2"
 serialization = "1.7.3"
 
 [libraries]
+commons-text = { module = "org.apache.commons:commons-text", version = "1.13.0" }
 android-gradle = { module = "com.android.tools.build:gradle", version.ref = "android-gradle" }
 junit = { module = "junit:junit", version.ref = "junit" }
 kotlin-gradle = { module = "org.jetbrains.kotlin:kotlin-gradle-plugin", version.ref = "kotlin-gradle" }
