@@ -23,7 +23,9 @@ android {
     namespace pkgName
     sourceSets {
         main {
-            manifest.srcFile "AndroidManifest.xml"
+            // Resolve the manifest before AGP snapshots its inputs for the configuration cache.
+            def moduleManifest = project.file("AndroidManifest.xml")
+            manifest.srcFile(moduleManifest.isFile() ? moduleManifest : rootProject.file("gradle/empty-extension-manifest.xml"))
             java.srcDirs = ['src']
             kotlin.srcDirs = ['src']
             res.srcDirs = ['res']
@@ -143,20 +145,3 @@ dependencies {
 // (a workaround for dev.datlag JsUnpacker) was removed: nothing in this repo depends
 // on JsUnpacker any more, and `libs.versions.kotlin.version` is not a valid catalog
 // accessor — the block would have thrown if the constraint had ever matched.
-
-tasks.register("writeManifestFile") {
-    doLast {
-        def manifest = android.sourceSets.getByName("main").manifest
-        if (!manifest.srcFile.exists()) {
-            File tempFile = layout.buildDirectory.get().file("tempAndroidManifest.xml").getAsFile()
-            if (!tempFile.exists()) {
-                tempFile.withWriter {
-                    it.write('<?xml version="1.0" encoding="utf-8"?>\n<manifest />\n')
-                }
-            }
-            manifest.srcFile(tempFile.path)
-        }
-    }
-}
-
-preBuild.dependsOn(writeManifestFile)
