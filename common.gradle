@@ -16,8 +16,11 @@ if (localPropertiesFile.exists()) {
 Project theme = ext.has("themePkg") ? project(":lib-multisrc:$themePkg") : null
 if (theme != null) evaluationDependsOn(theme.path)
 
+def compileSdkVersion = project.extensions.getByType(org.gradle.api.artifacts.VersionCatalogsExtension)
+        .named("kei").findVersion("android-sdk-compile").get().requiredVersion.toInteger()
+
 android {
-    compileSdk 34
+    compileSdk compileSdkVersion
 
     def pkgName = "eu.kanade.tachiyomi.animeextension.${project.parent.name}.${project.name}"
     namespace pkgName
@@ -139,6 +142,8 @@ dependencies {
     implementation(project(":core"))
     implementation(libs.commons.text)
     compileOnly(libs.bundles.common)
+    compileOnly(project(":extensions-lib"))
+    testImplementation(project(":extensions-lib"))
 }
 
 // NOTE: the former `kotlin-stdlib-jdk8:1.7.0 -> libs.versions.kotlin.version` force
