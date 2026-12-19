@@ -3,6 +3,7 @@
 package eu.kanade.tachiyomi.animeextension.en.fouranimo
 
 import androidx.preference.PreferenceScreen
+import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilter
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
@@ -12,37 +13,46 @@ import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Track
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.network.GET
-import extensions.utils.Source
-import extensions.utils.addListPreference
-import extensions.utils.addSetPreference
 import extensions.utils.asJsoup
-import extensions.utils.delegate
+import keiyoushi.annotation.Source
+import keiyoushi.network.get
+import keiyoushi.source.AniSource
+import keiyoushi.source.model.Related
+import keiyoushi.source.model.SAnimeUpdate
+import keiyoushi.source.model.VideoThumbnails
+import keiyoushi.utils.addListPreference
+import keiyoushi.utils.addSetPreference
+import keiyoushi.utils.delegate
+import keiyoushi.utils.getPreferencesLazy
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
-import okhttp3.Response
+import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
+import uy.kohesive.injekt.injectLazy
 import java.net.URLEncoder
 
-class FourAnimo : Source() {
-
-    override val name = "Zanix"
-
-    override val baseUrl = "https://zanix.tr"
-
-    override val lang = "en"
+@Source
+abstract class FourAnimo :
+    AniSource(),
+    ConfigurableAnimeSource {
 
     override val supportsLatest = true
 
     private val embedBaseUrl = "https://cdn.4animo.xyz"
 
+    private val preferences by getPreferencesLazy()
+    private val json: Json by injectLazy()
+
     override fun headersBuilder() = super.headersBuilder()
-        .add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
         .add("Referer", "$baseUrl/")
 
     // Preferences
@@ -73,15 +83,17 @@ class FourAnimo : Source() {
     }
 
     // ============================== Popular ===============================
-    override suspend fun getPopularAnime(page: Int): AnimesPage {
-        val response = client.newCall(GET("$baseUrl/most-popular?page=$page", headers)).execute()
-        return parseAnimeListFromDocument(response.asJsoup())
+    override suspend fun getPopularAnime(page: Int): AnimesPage = withContext(Dispatchers.IO) {
+        client.newCall(GET("$baseUrl/most-popular?page=$page", headers)).execute().use {
+            parseAnimeListFromDocument(it.asJsoup())
+        }
     }
 
     // ============================== Latest ================================
-    override suspend fun getLatestUpdates(page: Int): AnimesPage {
-        val response = client.newCall(GET("$baseUrl/recently-updated?page=$page", headers)).execute()
-        return parseAnimeListFromDocument(response.asJsoup())
+    override suspend fun getLatestUpdates(page: Int): AnimesPage = withContext(Dispatchers.IO) {
+        client.newCall(GET("$baseUrl/recently-updated?page=$page", headers)).execute().use {
+            parseAnimeListFromDocument(it.asJsoup())
+        }
     }
 
     // =============================== Search ===============================
@@ -127,8 +139,11 @@ class FourAnimo : Source() {
             urlBuilder.build().toString()
         }
 
-        val response = client.newCall(GET(targetUrl, headers)).execute()
-        return parseAnimeListFromDocument(response.asJsoup())
+        return withContext(Dispatchers.IO) {
+            client.newCall(GET(targetUrl, headers)).execute().use {
+                parseAnimeListFromDocument(it.asJsoup())
+            }
+        }
     }
 
     override fun getFilterList(): AnimeFilterList = AnimeFilterList(
@@ -141,16 +156,27 @@ class FourAnimo : Source() {
         Filters.GenreFilter(),
     )
 
-    // =========================== Anime Details ============================
-    override fun animeDetailsRequest(anime: SAnime): Request {
-        val url = if (anime.url.startsWith("http")) anime.url else "$baseUrl${anime.url}"
-        return GET(url, headers)
+    // =========================== Anime Details & Episodes ============================
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate {
+        if (!fetchDetails && !fetchEpisodes) {
+            return SAnimeUpdate(anime, episodes)
+        }
+
+        val updatedAnime = if (fetchDetails) parseAnimeDetails(anime) else anime
+        val updatedEpisodes = if (fetchEpisodes) parseEpisodeList(anime) else episodes
+        return SAnimeUpdate(updatedAnime, updatedEpisodes)
     }
 
-    override suspend fun getAnimeDetails(anime: SAnime): SAnime {
+    private suspend fun parseAnimeDetails(anime: SAnime): SAnime {
         val url = if (anime.url.startsWith("http")) anime.url else "$baseUrl${anime.url}"
-        val response = client.newCall(GET(url, headers)).execute()
-        val document = response.asJsoup()
+        val document = withContext(Dispatchers.IO) {
+            client.newCall(GET(url, headers)).execute().use { it.asJsoup() }
+        }
 
         val title = document.selectFirst("h1.film-name")?.text() ?: anime.title
         val poster = document.selectFirst(".anisc-poster img")?.attr("src")?.ifEmpty {
@@ -169,25 +195,28 @@ class FourAnimo : Source() {
         }
         val studios = document.select(".anisc-info .item-title:has(.item-head:contains(Studios)) a").joinToString(", ") { it.text() }
 
-        return anime.apply {
+        return SAnime.create().apply {
+            this.url = anime.url
             this.title = title
             this.thumbnail_url = poster
             this.description = description
             this.genre = genres.joinToString(", ")
             this.status = status
             this.author = studios
-            this.initialized = true
         }
     }
 
     // ============================== Episodes ==============================
-    override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> {
+    private suspend fun parseEpisodeList(anime: SAnime): List<SEpisode> {
         val cleanUrl = anime.url.removePrefix("/")
         val animeId = cleanUrl.substringAfterLast("-").takeWhile { it.isDigit() }
         val watchUrl = "$baseUrl/watch/$cleanUrl?ep=1"
-        val watchResponse = client.newCall(GET(watchUrl, headers)).execute()
-        val cookieHeader = watchResponse.headers("Set-Cookie").joinToString("; ") { it.substringBefore(";") }
-        val watchHtml = watchResponse.body.string()
+        val (cookieHeader, watchHtml) = withContext(Dispatchers.IO) {
+            client.newCall(GET(watchUrl, headers)).execute().use { watchResponse ->
+                val c = watchResponse.headers("Set-Cookie").joinToString("; ") { it.substringBefore(";") }
+                c to watchResponse.body.string()
+            }
+        }
 
         val token = """window\.AJAX_TOKEN\s*=\s*"([^"]+)"""".toRegex().find(watchHtml)?.groupValues?.get(1).orEmpty()
         val numericId = """let animeId\s*=\s*(\d+)""".toRegex().find(watchHtml)?.groupValues?.get(1) ?: animeId
@@ -203,48 +232,82 @@ class FourAnimo : Source() {
             }
             .build()
 
-        val epResponse = client.newCall(GET("$baseUrl/ajax/episodes?animeId=$numericId", epHeaders)).execute()
-        val epJson = epResponse.body.string()
+        val epJson = withContext(Dispatchers.IO) {
+            client.newCall(GET("$baseUrl/ajax/episodes?animeId=$numericId", epHeaders)).execute().use { it.body.string() }
+        }
 
         val episodesList = mutableListOf<SEpisode>()
         try {
             val root = json.parseToJsonElement(epJson).jsonObject
-            val epArray = root["episodes"]?.jsonArray ?: return emptyList()
+            val thumbnail = "https://s4.zanix.tr/poster/$numericId.jpg"
+            val epArray = root["episodes"]?.jsonArray
 
-            for (epElem in epArray) {
-                val epObj = epElem.jsonObject
-                val epId = epObj["id"]?.jsonPrimitive?.content ?: continue
-                val epNum = epObj["number"]?.jsonPrimitive?.content?.stripTrailingZero()?.toFloatOrNull() ?: 1.0f
-                val embedId = epObj["embed_id"]?.jsonPrimitive?.content ?: epId
-                val hasSub = epObj["sub"]?.jsonPrimitive?.content?.toBoolean() ?: true
-                val hasDub = epObj["dub"]?.jsonPrimitive?.content?.toBoolean() ?: false
+            if (epArray != null) {
+                for (epElem in epArray) {
+                    val epObj = epElem.jsonObject
+                    val epId = epObj["id"]?.jsonPrimitive?.content ?: continue
+                    val epNum = epObj["number"]?.jsonPrimitive?.content?.stripTrailingZero()?.toFloatOrNull() ?: 1.0f
+                    val embedId = epObj["embed_id"]?.jsonPrimitive?.content ?: epId
+                    val hasSub = epObj["sub"]?.jsonPrimitive?.content?.toBoolean() ?: true
+                    val hasDub = epObj["dub"]?.jsonPrimitive?.content?.toBoolean() ?: false
+                    val isFiller = epObj["filler"]?.jsonPrimitive?.content?.toBoolean() ?: false
 
-                val titlesObj = epObj["titles"]?.jsonObject
-                val epTitle = titlesObj?.get("en")?.jsonPrimitive?.content
-                    ?: titlesObj?.get("romaji")?.jsonPrimitive?.content
-                    ?: titlesObj?.get("ja")?.jsonPrimitive?.content
-                    ?: epObj["title"]?.jsonPrimitive?.content
-                    ?: ""
+                    val titlesObj = epObj["titles"]?.jsonObject
+                    val epTitle = titlesObj?.get("en")?.jsonPrimitive?.content
+                        ?: titlesObj?.get("romaji")?.jsonPrimitive?.content
+                        ?: titlesObj?.get("ja")?.jsonPrimitive?.content
+                        ?: epObj["title"]?.jsonPrimitive?.content
+                        ?: ""
 
-                val thumbnail = "https://s4.zanix.tr/poster/$numericId.jpg"
-
-                val ep = SEpisode.create().apply {
-                    name = if (epTitle.isNotBlank() && !epTitle.startsWith("Episode", ignoreCase = true)) {
-                        "Episode ${epNum.toInt()}: $epTitle"
-                    } else {
-                        "Episode ${epNum.toInt()}"
+                    val ep = SEpisode.create().apply {
+                        name = if (epTitle.isNotBlank() && !epTitle.startsWith("Episode", ignoreCase = true)) {
+                            "Episode ${epNum.toInt()}: $epTitle"
+                        } else {
+                            "Episode ${epNum.toInt()}"
+                        }
+                        episode_number = epNum
+                        setUrlWithoutDomain("$epId|$embedId|$numericId|${epNum.toInt()}|$hasSub|$hasDub")
+                        scanlator = when {
+                            hasSub && hasDub -> "Sub / Dub"
+                            hasDub -> "Dub"
+                            hasSub -> "Sub"
+                            else -> "Sub"
+                        }
+                        preview_url = thumbnail
+                        fillermark = isFiller
                     }
-                    episode_number = epNum
-                    setUrlWithoutDomain("$epId|$embedId|$numericId|${epNum.toInt()}|$hasSub|$hasDub")
-                    scanlator = when {
-                        hasSub && hasDub -> "Sub / Dub"
-                        hasDub -> "Dub"
-                        hasSub -> "Sub"
-                        else -> "Sub"
-                    }
-                    preview_url = thumbnail
+                    episodesList.add(ep)
                 }
-                episodesList.add(ep)
+            } else {
+                val resultHtml = root["result"]?.jsonPrimitive?.content ?: return emptyList()
+                val doc = Jsoup.parseBodyFragment(resultHtml)
+                for (el in doc.select("a.ssl-item.ep-item")) {
+                    val epId = el.attr("data-id").ifBlank { continue }
+                    val epNum = el.attr("data-number").stripTrailingZero().toFloatOrNull() ?: 1.0f
+                    val hasSub = el.attr("data-sub") != "0"
+                    val hasDub = el.attr("data-dub") == "1"
+                    val isFiller = el.hasClass("ssl-item-filler")
+                    val epTitle = el.selectFirst(".ep-name")?.text().orEmpty()
+
+                    val ep = SEpisode.create().apply {
+                        name = if (epTitle.isNotBlank() && !epTitle.startsWith("Episode", ignoreCase = true)) {
+                            "Episode ${epNum.toInt()}: $epTitle"
+                        } else {
+                            "Episode ${epNum.toInt()}"
+                        }
+                        episode_number = epNum
+                        setUrlWithoutDomain("$epId|$epId|$numericId|${epNum.toInt()}|$hasSub|$hasDub")
+                        scanlator = when {
+                            hasSub && hasDub -> "Sub / Dub"
+                            hasDub -> "Dub"
+                            hasSub -> "Sub"
+                            else -> "Sub"
+                        }
+                        preview_url = thumbnail
+                        fillermark = isFiller
+                    }
+                    episodesList.add(ep)
+                }
             }
         } catch (_: Exception) {}
 
@@ -254,7 +317,7 @@ class FourAnimo : Source() {
     private fun String.stripTrailingZero(): String = if (this.endsWith(".0")) this.dropLast(2) else this
 
     // ============================ Video Links =============================
-    override suspend fun getHosterList(episode: SEpisode): List<Hoster> {
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> {
         val cleanUrl = episode.url.removePrefix("/")
         val parts = cleanUrl.split("|")
 
@@ -320,7 +383,7 @@ class FourAnimo : Source() {
         return sortHostersByPreference(hosters)
     }
 
-    override suspend fun getVideoList(hoster: Hoster): List<Video> = coroutineScope {
+    override suspend fun fetchVideoList(hoster: Hoster): List<Video> = coroutineScope {
         val parts = hoster.hosterUrl.split("|")
         val serverName = parts.getOrNull(0) ?: hoster.hosterName
         val subEmbedUrl = parts.getOrNull(1).orEmpty()
@@ -337,6 +400,17 @@ class FourAnimo : Source() {
         FourAnimoHlsServer.processVideoList(client, videos.sortVideos())
     }
 
+    override suspend fun fetchVideoThumbnails(video: Video): VideoThumbnails? {
+        val internal = video.internalData
+        if (!internal.startsWith(THUMBNAILS_PREFIX)) return null
+        val payload = internal.removePrefix(THUMBNAILS_PREFIX)
+        val vttUrlStr = payload.substringBefore('\n')
+        val referer = payload.substringAfter('\n', "$embedBaseUrl/")
+        val vttUrl = vttUrlStr.toHttpUrlOrNull() ?: return null
+        val vttHeaders = headersBuilder().set("Referer", referer).build()
+        return VideoThumbnails.fromVtt(network.client.get(vttUrl, vttHeaders))
+    }
+
     private fun extractVideosFromEmbed(audioPrefix: String, serverName: String, embedUrl: String): List<Video> {
         return try {
             val embedReq = Request.Builder()
@@ -344,43 +418,58 @@ class FourAnimo : Source() {
                 .headers(headers.newBuilder().set("Referer", "$baseUrl/").build())
                 .build()
 
-            val embedHtml = client.newCall(embedReq).execute().body.string()
+            val (finalEmbedUrl, embedHtml) = client.newCall(embedReq).execute().use { resp ->
+                resp.request.url.toString() to resp.body.string()
+            }
 
             val sourcesUrlMatch = """var sourcesUrl\s*=\s*['"]([^'"]+)['"]""".toRegex().find(embedHtml)
                 ?: return emptyList()
 
             val sourcesPath = sourcesUrlMatch.groupValues[1]
-            val fullSourcesUrl = if (sourcesPath.startsWith("http")) sourcesPath else "$embedBaseUrl$sourcesPath"
+            val fullSourcesUrl = finalEmbedUrl.toHttpUrlOrNull()?.resolve(sourcesPath)?.toString()
+                ?: if (sourcesPath.startsWith("http")) sourcesPath else "$embedBaseUrl$sourcesPath"
 
             val sourcesReq = Request.Builder()
                 .url(fullSourcesUrl)
-                .headers(headers.newBuilder().set("Referer", embedUrl).build())
+                .headers(headers.newBuilder().set("Referer", finalEmbedUrl).build())
                 .build()
 
-            val sourcesJsonStr = client.newCall(sourcesReq).execute().body.string()
+            val (sourcesBaseUrl, sourcesJsonStr) = client.newCall(sourcesReq).execute().use { resp ->
+                resp.request.url to resp.body.string()
+            }
             val jsonRoot = json.parseToJsonElement(sourcesJsonStr).jsonObject
 
             val rawFile = jsonRoot["sources"]?.jsonArray?.getOrNull(0)?.jsonObject?.get("file")?.jsonPrimitive?.content
                 ?: jsonRoot["file"]?.jsonPrimitive?.content
                 ?: return emptyList()
 
-            val m3u8Url = if (rawFile.startsWith("http")) rawFile else "$embedBaseUrl$rawFile"
+            val m3u8Url = sourcesBaseUrl.resolve(rawFile)?.toString()
+                ?: if (rawFile.startsWith("http")) rawFile else "$embedBaseUrl$rawFile"
 
             val subtitleTracks = mutableListOf<Track>()
+            var thumbnailVttUrl = ""
             jsonRoot["tracks"]?.jsonArray?.forEach { trackElem ->
                 val trackObj = trackElem.jsonObject
                 val kind = trackObj["kind"]?.jsonPrimitive?.content
-                if (kind == "captions" || kind == "subtitles") {
-                    val file = trackObj["file"]?.jsonPrimitive?.content ?: return@forEach
-                    val label = trackObj["label"]?.jsonPrimitive?.content ?: "Subtitles"
-                    val subFileUrl = if (file.startsWith("http")) file else "$embedBaseUrl$file"
-                    subtitleTracks.add(Track(subFileUrl, label))
+                val file = trackObj["file"]?.jsonPrimitive?.content ?: return@forEach
+                val resolvedFile = sourcesBaseUrl.resolve(file)?.toString()
+                    ?: if (file.startsWith("http")) file else "$embedBaseUrl$file"
+                when (kind) {
+                    "captions", "subtitles" -> {
+                        val label = trackObj["label"]?.jsonPrimitive?.content ?: "Subtitles"
+                        subtitleTracks.add(Track(resolvedFile, label))
+                    }
+
+                    "thumbnails" -> if (thumbnailVttUrl.isBlank()) {
+                        thumbnailVttUrl = resolvedFile
+                    }
                 }
             }
+            val thumbData = if (thumbnailVttUrl.isNotBlank()) "$THUMBNAILS_PREFIX$thumbnailVttUrl\n$finalEmbedUrl" else ""
 
             val m3u8Req = Request.Builder()
                 .url(m3u8Url)
-                .headers(headers.newBuilder().set("Referer", embedUrl).build())
+                .headers(headers.newBuilder().set("Referer", finalEmbedUrl).build())
                 .build()
             val m3u8Content = client.newCall(m3u8Req).execute().body.string()
 
@@ -399,15 +488,16 @@ class FourAnimo : Source() {
                     } else if (line.isNotEmpty() && !line.startsWith("#")) {
                         val streamUrl = when {
                             line.startsWith("http") -> line
-                            line.startsWith("/") -> "$embedBaseUrl$line"
+                            line.startsWith("/") -> sourcesBaseUrl.resolve(line)?.toString() ?: "$embedBaseUrl$line"
                             else -> "${m3u8Url.substringBeforeLast("/")}/$line"
                         }
                         videos.add(
                             Video(
                                 videoUrl = streamUrl,
                                 videoTitle = "$audioPrefix - $serverName - $currentQuality",
-                                headers = headers.newBuilder().set("Referer", embedUrl).build(),
+                                headers = headers.newBuilder().set("Referer", finalEmbedUrl).build(),
                                 subtitleTracks = subtitleTracks,
+                                internalData = thumbData,
                             ),
                         )
                     }
@@ -419,8 +509,9 @@ class FourAnimo : Source() {
                     Video(
                         videoUrl = m3u8Url,
                         videoTitle = "$audioPrefix - $serverName",
-                        headers = headers.newBuilder().set("Referer", embedUrl).build(),
+                        headers = headers.newBuilder().set("Referer", finalEmbedUrl).build(),
                         subtitleTracks = subtitleTracks,
+                        internalData = thumbData,
                     ),
                 )
             }
@@ -451,14 +542,14 @@ class FourAnimo : Source() {
     }
 
     // ============================ Recommendations =============================
-    fun relatedAnimeListRequest(anime: SAnime): Request {
-        val url = if (anime.url.startsWith("http")) anime.url else "$baseUrl${anime.url}"
-        return GET(url, headers)
-    }
+    override val hasRelatedAnime: Boolean = true
 
-    fun relatedAnimeListParse(response: Response): List<SAnime> {
-        val doc = response.asJsoup()
-        return doc.select(".block_area-realtime li, .film_list-wfeature .flw-item").mapNotNull { el ->
+    override suspend fun fetchRelatedAnime(anime: SAnime): List<Related> {
+        val url = if (anime.url.startsWith("http")) anime.url else "$baseUrl${anime.url}"
+        val doc = withContext(Dispatchers.IO) {
+            client.newCall(GET(url, headers)).execute().use { it.asJsoup() }
+        }
+        val items = doc.select(".block_area-realtime li, .film_list-wfeature .flw-item").mapNotNull { el ->
             val titleEl = el.selectFirst(".film-name a") ?: return@mapNotNull null
             val title = titleEl.attr("title").ifEmpty { titleEl.text() }
             val href = titleEl.attr("href")
@@ -471,6 +562,7 @@ class FourAnimo : Source() {
                 thumbnail_url = poster
             }
         }
+        return if (items.isEmpty()) emptyList() else listOf(Related("Related", items))
     }
 
     // ============================== Settings ==============================
@@ -522,6 +614,8 @@ class FourAnimo : Source() {
     }
 
     companion object {
+        private const val THUMBNAILS_PREFIX = "thumbnails:"
+
         private const val PREF_QUALITY_KEY = "pref_quality"
         private const val PREF_QUALITY_DEFAULT = "1080"
 

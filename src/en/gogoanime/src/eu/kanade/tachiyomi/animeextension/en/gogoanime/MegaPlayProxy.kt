@@ -6,6 +6,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.InputStream
+import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.Executors
@@ -35,7 +36,7 @@ class MegaPlayProxy(private val client: OkHttpClient) {
     fun start(): Boolean {
         if (serverSocket != null && !serverSocket!!.isClosed) return true
         return try {
-            serverSocket = ServerSocket(0).also { socket ->
+            serverSocket = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")).also { socket ->
                 port = socket.localPort
                 executor.execute {
                     while (!socket.isClosed) {
@@ -136,7 +137,6 @@ class MegaPlayProxy(private val client: OkHttpClient) {
         val request = Request.Builder()
             .url(segmentUrl)
             .header("Referer", referer)
-            .header("User-Agent", USER_AGENT)
             .build()
         try {
             client.newCall(request).execute().use { response ->
@@ -161,7 +161,6 @@ class MegaPlayProxy(private val client: OkHttpClient) {
         val request = Request.Builder()
             .url(url)
             .header("Referer", referer)
-            .header("User-Agent", USER_AGENT)
             .build()
         client.newCall(request).execute().use { response ->
             if (response.isSuccessful) response.body.string() else null
@@ -216,10 +215,5 @@ class MegaPlayProxy(private val client: OkHttpClient) {
             flush()
         }
         runCatching { sock.shutdownOutput() }
-    }
-
-    companion object {
-        private const val USER_AGENT =
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
     }
 }

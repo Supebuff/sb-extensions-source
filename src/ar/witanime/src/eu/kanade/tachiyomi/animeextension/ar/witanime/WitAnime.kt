@@ -2,7 +2,10 @@ package eu.kanade.tachiyomi.animeextension.ar.witanime
 
 import android.util.Base64
 import androidx.preference.PreferenceScreen
+import eu.kanade.tachiyomi.animeextension.ar.witanime.extractors.MegaExtractor
+import eu.kanade.tachiyomi.animeextension.ar.witanime.extractors.MegaStreamInterceptor
 import eu.kanade.tachiyomi.animeextension.ar.witanime.extractors.SharedExtractor
+import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilter
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
@@ -20,14 +23,16 @@ import eu.kanade.tachiyomi.lib.playlistutils.PlaylistUtils
 import eu.kanade.tachiyomi.lib.streamtapeextractor.StreamTapeExtractor
 import eu.kanade.tachiyomi.lib.universalextractor.UniversalExtractor
 import eu.kanade.tachiyomi.network.GET
-import eu.kanade.tachiyomi.network.interceptor.rateLimit
-import extensions.utils.Source
 import extensions.utils.asJsoup
-import extensions.utils.parseAs
-import extensions.utils.toJsonString
-import keiyoushi.utils.addBaseUrlPreference
+import keiyoushi.annotation.Source
+import keiyoushi.network.rateLimit
+import keiyoushi.source.AniSource
+import keiyoushi.source.model.SAnimeUpdate
+import keiyoushi.source.stream.StreamInterceptor
 import keiyoushi.utils.addListPreference
-import keiyoushi.utils.parallelCatchingFlatMap
+import keiyoushi.utils.getPreferencesLazy
+import keiyoushi.utils.parseAs
+import keiyoushi.utils.toJsonString
 import kotlinx.coroutines.delay
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
@@ -43,33 +48,30 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import kotlin.time.Duration.Companion.seconds
 
-class WitAnime : Source() {
-
-    override val name = "WIT ANIME"
-
-    override val baseUrl: String
-        get() = preferences.getString(PREF_BASE_URL_KEY, PREF_BASE_URL_DEFAULT) ?: PREF_BASE_URL_DEFAULT
-
-    override val lang = "ar"
+@Source
+abstract class WitAnime :
+    AniSource(),
+    ConfigurableAnimeSource {
 
     override val supportsLatest = true
 
-    override val client: OkHttpClient by lazy {
-        network.client.newBuilder()
-            .addInterceptor(CloudflareInterceptor(network.client))
-            .rateLimit(permits = 1, period = 2.seconds)
-            .build()
-    }
+    private val preferences by getPreferencesLazy()
+
+    override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder = addInterceptor(CloudflareInterceptor(network.client))
+
+    private val witClient by lazy { client.newBuilder().rateLimit(1, 2.seconds).build() }
+    private val witGateClient by lazy { witClient.newBuilder().followRedirects(false).build() }
 
     override fun headersBuilder(): Headers.Builder = super.headersBuilder()
-        .add("Referer", "$baseUrl/")
-        .add("User-Agent", CloudflareInterceptor.DEFAULT_USER_AGENT)
-        .add("sec-ch-ua", "\"Chromium\";v=\"131\", \"Google Chrome\";v=\"131\", \"Not_A Brand\";v=\"24\"")
-        .add("sec-ch-ua-mobile", "?0")
-        .add("sec-ch-ua-platform", "\"Windows\"")
-        .add("Accept-Language", "ar,en-US;q=0.9,en;q=0.8")
+        .set("Referer", "$baseUrl/")
+        .set("User-Agent", CloudflareInterceptor.DEFAULT_USER_AGENT)
+        .set("sec-ch-ua", "\"Chromium\";v=\"131\", \"Google Chrome\";v=\"131\", \"Not_A Brand\";v=\"24\"")
+        .set("sec-ch-ua-mobile", "?0")
+        .set("sec-ch-ua-platform", "\"Windows\"")
+        .set("Accept-Language", "ar,en-US;q=0.9,en;q=0.8")
 
     // Extractors
     private val mp4uploadExtractor by lazy { Mp4uploadExtractor(client) }
@@ -78,6 +80,9 @@ class WitAnime : Source() {
     private val dailymotionExtractor by lazy { DailymotionExtractor(client, headers) }
     private val streamtapeExtractor by lazy { StreamTapeExtractor(client) }
     private val sharedExtractor by lazy { SharedExtractor(client) }
+    private val megaStream = MegaStreamInterceptor()
+    override val streamInterceptors: List<StreamInterceptor> = listOf(megaStream)
+    private val megaExtractor by lazy { MegaExtractor(client, headers, megaStream) }
     private val universalExtractor by lazy { UniversalExtractor(client) }
     private val playlistUtils by lazy { PlaylistUtils(client, headers) }
 
@@ -229,9 +234,22 @@ class WitAnime : Source() {
         GenreFilter(),
     )
 
-    // =========================== Anime Details ============================
-    override suspend fun getAnimeDetails(anime: SAnime): SAnime {
+    // ===================== Anime Details & Episodes =======================
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate {
+        if (!fetchDetails && !fetchEpisodes) return SAnimeUpdate(anime, episodes)
         val doc = client.newCall(GET("$baseUrl${anime.url}", headers)).execute().asJsoup()
+        return SAnimeUpdate(
+            anime = if (fetchDetails) parseAnimeDetails(doc, anime) else anime,
+            episodes = if (fetchEpisodes) parseEpisodeList(doc) else episodes,
+        )
+    }
+
+    private fun parseAnimeDetails(doc: org.jsoup.nodes.Document, anime: SAnime): SAnime {
         val title = doc.selectFirst("h1")?.text()?.ifBlank { null } ?: anime.title
         val thumb = doc.selectFirst("img[src*='posters']")?.let { img ->
             img.attr("abs:src").ifBlank { img.attr("src") }
@@ -261,13 +279,10 @@ class WitAnime : Source() {
                     append(synopsis)
                 }
             }.trim()
-            initialized = true
         }
     }
 
-    // ============================== Episodes ==============================
-    override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> {
-        val doc = client.newCall(GET("$baseUrl${anime.url}", headers)).execute().asJsoup()
+    private fun parseEpisodeList(doc: org.jsoup.nodes.Document): List<SEpisode> {
         val episodes = mutableListOf<SEpisode>()
 
         val epElements = doc.select("div[data-episode-list] a.group.rounded-xl[href*='/watch/']").distinctBy { it.attr("href") }
@@ -322,18 +337,23 @@ class WitAnime : Source() {
     }
 
     // ============================ Video Links =============================
-    override suspend fun getHosterList(episode: SEpisode): List<Hoster> {
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> {
         val cleanBaseUrl = baseUrl.trimEnd('/')
-        val cleanEpUrl = "/" + episode.url.removePrefix(cleanBaseUrl).trimStart('/')
+        val cleanEpUrl = "/" + episode.url.replace(Regex("^https?://[^/]+"), "").trimStart('/')
         val watchUrl = "$cleanBaseUrl$cleanEpUrl"
         val httpUrl = watchUrl.toHttpUrl()
 
-        var watchResp = client.newCall(GET(watchUrl, headers)).execute()
-        if (watchResp.code == 429) {
-            watchResp.close()
-            delay(2500)
-            watchResp = client.newCall(GET(watchUrl, headers)).execute()
-        }
+        val watchReq = Request.Builder()
+            .url(watchUrl)
+            .headers(headers)
+            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            .header("Sec-Fetch-Dest", "document")
+            .header("Sec-Fetch-Mode", "navigate")
+            .header("Sec-Fetch-Site", "same-origin")
+            .header("Sec-Fetch-User", "?1")
+            .build()
+
+        var watchResp = executeWith429Retry(witClient, watchReq)
 
         if (!watchResp.isSuccessful) {
             val code = watchResp.code
@@ -354,13 +374,7 @@ class WitAnime : Source() {
             client.cookieJar.loadForRequest(httpUrl).joinToString("; ") { "${it.name}=${it.value}" }
         }.getOrNull().orEmpty()
         val rawRespCookies = respCookieHeaders.joinToString("; ") { it.substringBefore(";") }
-        val combinedCookies = buildString {
-            if (jarCookies.isNotBlank()) append(jarCookies)
-            if (rawRespCookies.isNotBlank()) {
-                if (isNotEmpty()) append("; ")
-                append(rawRespCookies)
-            }
-        }
+        val combinedCookies = mergeCookies(jarCookies, rawRespCookies)
 
         val doc = watchResp.asJsoup()
 
@@ -387,12 +401,20 @@ class WitAnime : Source() {
         }?.replace("\\/", "/")?.trim()
 
         val sourcesPath = when {
-            !rawSourcesUrl.isNullOrBlank() -> {
-                if (rawSourcesUrl.startsWith("http")) rawSourcesUrl else "$cleanBaseUrl/${rawSourcesUrl.trimStart('/')}"
+            !rawSourcesUrl.isNullOrBlank() -> when {
+                rawSourcesUrl.startsWith("//") -> "https:$rawSourcesUrl"
+                rawSourcesUrl.startsWith("http", ignoreCase = true) -> rawSourcesUrl
+                else -> "$cleanBaseUrl/${rawSourcesUrl.trimStart('/')}"
             }
 
             else -> "$cleanBaseUrl/${cleanEpUrl.trim('/')}/sources"
         }
+        val sourcesHttpUrl = sourcesPath.toHttpUrl()
+        val baseHttpUrl = cleanBaseUrl.toHttpUrl()
+        val sourceIsSameOrigin = sourcesHttpUrl.scheme == baseHttpUrl.scheme &&
+            sourcesHttpUrl.host == baseHttpUrl.host &&
+            sourcesHttpUrl.port == baseHttpUrl.port
+        val sourceFetchSite = if (sourceIsSameOrigin) "same-origin" else "cross-site"
 
         val reqBuilder = Request.Builder()
             .url(sourcesPath)
@@ -401,22 +423,16 @@ class WitAnime : Source() {
             .header("Referer", watchUrl)
             .header("Origin", cleanBaseUrl)
             .header("X-CSRF-TOKEN", csrfToken)
-            .header("X-Requested-With", "XMLHttpRequest")
             .header("Accept", "application/json, text/plain, */*")
             .header("Sec-Fetch-Dest", "empty")
             .header("Sec-Fetch-Mode", "cors")
-            .header("Sec-Fetch-Site", "same-origin")
+            .header("Sec-Fetch-Site", sourceFetchSite)
 
         if (combinedCookies.isNotBlank()) {
             reqBuilder.header("Cookie", combinedCookies)
         }
 
-        var sourcesResp = client.newCall(reqBuilder.build()).execute()
-        if (sourcesResp.code == 429) {
-            sourcesResp.close()
-            delay(2500)
-            sourcesResp = client.newCall(reqBuilder.build()).execute()
-        }
+        var sourcesResp = executeWith429Retry(witClient, reqBuilder.build())
 
         if (!sourcesResp.isSuccessful) {
             val code = sourcesResp.code
@@ -433,13 +449,7 @@ class WitAnime : Source() {
             runCatching { client.cookieJar.saveFromResponse(sourcesPath.toHttpUrl(), parsedPostCookies) }
         }
         val rawPostCookies = postCookieHeaders.joinToString("; ") { it.substringBefore(";") }
-        val sessionCookies = buildString {
-            if (combinedCookies.isNotBlank()) append(combinedCookies)
-            if (rawPostCookies.isNotBlank()) {
-                if (isNotEmpty()) append("; ")
-                append(rawPostCookies)
-            }
-        }
+        val sessionCookies = mergeCookies(combinedCookies, rawPostCookies)
 
         val sourcesJson = sourcesResp.parseAs<JsonObject>()
         val hosterMap = mutableMapOf<String, MutableList<ServerItem>>()
@@ -465,24 +475,26 @@ class WitAnime : Source() {
             }
         }
 
-        // Downloads
-        val downloadsObj = sourcesJson["downloads"]?.jsonObject
-        downloadsObj?.forEach { (quality, dlArray) ->
-            dlArray.jsonArray.forEach { d ->
-                val dObj = d.jsonObject
-                val token = dObj["token"]?.jsonPrimitive?.contentOrNull ?: return@forEach
-                val rawLabel = dObj["label"]?.jsonPrimitive?.contentOrNull ?: "Download"
-                val label = "[DL] " + rawLabel.replaceFirstChar { it.uppercase() }
-                hosterMap.getOrPut(label) { mutableListOf() }.add(
-                    ServerItem(
-                        quality = quality,
-                        token = token,
-                        isDownload = true,
-                        watchUrl = watchUrl,
-                        csrfToken = csrfToken,
-                        cookies = sessionCookies,
-                    ),
-                )
+        // Downloads (only as fallback when no streaming players exist; download links are often .zip archives)
+        if (hosterMap.isEmpty()) {
+            val downloadsObj = sourcesJson["downloads"]?.jsonObject
+            downloadsObj?.forEach { (quality, dlArray) ->
+                dlArray.jsonArray.forEach { d ->
+                    val dObj = d.jsonObject
+                    val token = dObj["token"]?.jsonPrimitive?.contentOrNull ?: return@forEach
+                    val rawLabel = dObj["label"]?.jsonPrimitive?.contentOrNull ?: "Download"
+                    val label = "[DL] " + rawLabel.replaceFirstChar { it.uppercase() }
+                    hosterMap.getOrPut(label) { mutableListOf() }.add(
+                        ServerItem(
+                            quality = quality,
+                            token = token,
+                            isDownload = true,
+                            watchUrl = watchUrl,
+                            csrfToken = csrfToken,
+                            cookies = sessionCookies,
+                        ),
+                    )
+                }
             }
         }
 
@@ -499,7 +511,7 @@ class WitAnime : Source() {
         }.sortedByDescending { it.hosterName.contains(prefServer, ignoreCase = true) }
     }
 
-    override suspend fun getVideoList(hoster: Hoster): List<Video> {
+    override suspend fun fetchVideoList(hoster: Hoster): List<Video> {
         if (!hoster.hosterUrl.startsWith("[")) {
             return extractVideosFromUrl(hoster.hosterUrl, hoster.hosterName)
         }
@@ -508,72 +520,125 @@ class WitAnime : Source() {
             ?: return emptyList()
 
         val cleanBaseUrl = baseUrl.trimEnd('/')
+        val prefQuality = preferences.getString(PREF_QUALITY_KEY, PREF_QUALITY_DEFAULT) ?: PREF_QUALITY_DEFAULT
+        val orderedItems = items.sortedByDescending { it.quality.contains(prefQuality, ignoreCase = true) }
+        var hitRateLimit = false
 
-        return items.parallelCatchingFlatMap { item ->
-            val endpoint = if (item.isDownload) "/watch/download-source/" else "/watch/stream-source/"
-            val gateEndpoint = if (item.isDownload) "/watch/download-gate/" else "/watch/stream-gate/"
+        val videos = orderedItems.flatMap { item ->
+            runCatching {
+                val endpoint = if (item.isDownload) "/watch/download-source/" else "/watch/stream-source/"
+                val gateEndpoint = if (item.isDownload) "/watch/download-gate/" else "/watch/stream-gate/"
 
-            // 1. Authorize token in session
-            val authBuilder = Request.Builder()
-                .url("$cleanBaseUrl$endpoint${item.token}")
-                .post("".toRequestBody(null))
-                .headers(headers)
-                .header("Referer", item.watchUrl)
-                .header("Origin", cleanBaseUrl)
-                .header("X-CSRF-TOKEN", item.csrfToken)
-                .header("X-Requested-With", "XMLHttpRequest")
-                .header("Accept", "application/json, text/plain, */*")
-                .header("Sec-Fetch-Dest", "empty")
-                .header("Sec-Fetch-Mode", "cors")
-                .header("Sec-Fetch-Site", "same-origin")
+                // 1. Authorize token in session
+                val authBuilder = Request.Builder()
+                    .url("$cleanBaseUrl$endpoint${item.token}")
+                    .post("".toRequestBody(null))
+                    .headers(headers)
+                    .header("Referer", item.watchUrl)
+                    .header("Origin", cleanBaseUrl)
+                    .header("X-CSRF-TOKEN", item.csrfToken)
+                    .header("Accept", "application/json, text/plain, */*")
+                    .header("Sec-Fetch-Dest", "empty")
+                    .header("Sec-Fetch-Mode", "cors")
+                    .header("Sec-Fetch-Site", "same-origin")
 
-            if (item.cookies.isNotBlank()) {
-                authBuilder.header("Cookie", item.cookies)
-            }
+                if (item.cookies.isNotBlank()) {
+                    authBuilder.header("Cookie", item.cookies)
+                }
 
-            val authResp = runCatching { client.newCall(authBuilder.build()).execute() }.getOrNull()
-            val authCookies = authResp?.headers("Set-Cookie")?.joinToString("; ") { it.substringBefore(";") } ?: ""
-            val gateCookies = buildString {
-                if (item.cookies.isNotBlank()) append(item.cookies)
-                if (authCookies.isNotBlank()) {
-                    if (isNotEmpty()) append("; ")
-                    append(authCookies)
+                val authResp = runCatching { executeWith429Retry(witClient, authBuilder.build()) }.getOrNull()
+                    ?: return@flatMap emptyList()
+                val authCookies: String
+                authResp.use { resp ->
+                    if (!resp.isSuccessful) {
+                        if (resp.code == 429) hitRateLimit = true
+                        return@flatMap emptyList()
+                    }
+                    authCookies = resp.headers("Set-Cookie").joinToString("; ") { it.substringBefore(";") }
+                }
+                val gateCookies = mergeCookies(item.cookies, authCookies)
+
+                // 2. Gate endpoint to resolve redirect without sending WitAnime headers to external embed hosts.
+                // DO NOT pass the watch page as Referer: WitAnime gate returns 404 when Referer is sent!
+                val gateBuilder = Request.Builder()
+                    .url("$cleanBaseUrl$gateEndpoint${item.token}")
+                    .headers(headers)
+                    .removeHeader("Referer")
+                    .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                    .header("Sec-Fetch-Dest", if (item.isDownload) "document" else "iframe")
+                    .header("Sec-Fetch-Mode", "navigate")
+                    .header("Sec-Fetch-Site", "same-origin")
+
+                if (gateCookies.isNotBlank()) {
+                    gateBuilder.header("Cookie", gateCookies)
+                }
+
+                val gateResp = runCatching { executeWith429Retry(witGateClient, gateBuilder.build()) }.getOrNull()
+                    ?: return@flatMap emptyList()
+
+                val resolvedUrl = gateResp.use { resp ->
+                    if (resp.isRedirect) {
+                        val location = resp.header("Location").orEmpty()
+                        if (location.isBlank()) return@flatMap emptyList()
+                        resp.request.url.resolve(location)?.toString() ?: return@flatMap emptyList()
+                    } else if (resp.isSuccessful) {
+                        val finalUrl = resp.request.url.toString()
+                        if (!finalUrl.contains("/watch/")) {
+                            finalUrl
+                        } else {
+                            val gateDoc = org.jsoup.Jsoup.parse(resp.body.string(), cleanBaseUrl)
+                            gateDoc.selectFirst("iframe")?.let { it.attr("abs:src").ifBlank { it.attr("src") }.ifBlank { it.attr("data-src") } }
+                                ?: gateDoc.selectFirst("source, video")?.let { it.attr("abs:src").ifBlank { it.attr("src") } }
+                                ?: finalUrl
+                        }
+                    } else {
+                        if (resp.code == 429) hitRateLimit = true
+                        return@flatMap emptyList()
+                    }
+                }
+
+                extractVideosFromUrl(resolvedUrl, "${hoster.hosterName} - ${item.quality}")
+            }.getOrElse { emptyList() }
+        }
+
+        if (videos.isEmpty() && hitRateLimit) {
+            throw Exception("تم حظر الطلب مؤقتاً (HTTP 429) بسبب قيود الموقع - يُرجى تبديل وضع الطيران أو تفعيل VPN لتغيير الـ IP والانتظار لحظة")
+        }
+
+        return videos.sortVideos()
+    }
+
+    private fun mergeCookies(vararg cookieStrings: String): String {
+        val cookieMap = linkedMapOf<String, String>()
+        cookieStrings.forEach { raw ->
+            raw.split(";").forEach { part ->
+                val trimmed = part.trim()
+                val eqIndex = trimmed.indexOf('=')
+                if (eqIndex > 0) {
+                    val name = trimmed.substring(0, eqIndex).trim()
+                    val value = trimmed.substring(eqIndex + 1).trim()
+                    if (name.isNotEmpty()) {
+                        cookieMap[name] = value
+                    }
                 }
             }
-            authResp?.close()
+        }
+        return cookieMap.entries.joinToString("; ") { "${it.key}=${it.value}" }
+    }
 
-            // 2. Gate endpoint to follow redirect.
-            // DO NOT pass the watch page as Referer: WitAnime gate returns 404 when Referer is sent!
-            val gateBuilder = Request.Builder()
-                .url("$cleanBaseUrl$gateEndpoint${item.token}")
-                .headers(headers)
-                .removeHeader("Referer")
-                .header("Sec-Fetch-Dest", if (item.isDownload) "document" else "iframe")
-                .header("Sec-Fetch-Mode", "navigate")
-                .header("Sec-Fetch-Site", "same-origin")
-
-            if (gateCookies.isNotBlank()) {
-                gateBuilder.header("Cookie", gateCookies)
+    private suspend fun executeWith429Retry(callClient: OkHttpClient, request: Request, maxRetries: Int = 2): Response {
+        var attempt = 0
+        while (true) {
+            val response = callClient.newCall(request).execute()
+            if (response.code != 429 || attempt >= maxRetries) {
+                return response
             }
-
-            val gateClient = client.newBuilder().followRedirects(true).build()
-            val gateResp = runCatching { gateClient.newCall(gateBuilder.build()).execute() }.getOrNull()
-                ?: return@parallelCatchingFlatMap emptyList()
-
-            val finalUrl = gateResp.request.url.toString()
-            val gateHtml = if (finalUrl.contains("/watch/")) gateResp.body.string() else ""
-
-            val resolvedUrl = if (!finalUrl.contains("/watch/")) {
-                finalUrl
-            } else {
-                val gateDoc = org.jsoup.Jsoup.parse(gateHtml, cleanBaseUrl)
-                gateDoc.selectFirst("iframe")?.let { it.attr("abs:src").ifBlank { it.attr("src") }.ifBlank { it.attr("data-src") } }
-                    ?: gateDoc.selectFirst("source, video")?.let { it.attr("abs:src").ifBlank { it.attr("src") } }
-                    ?: finalUrl
-            }
-
-            extractVideosFromUrl(resolvedUrl, "${hoster.hosterName} - ${item.quality}")
-        }.sortVideos()
+            val retryAfterMs = response.header("Retry-After")?.toLongOrNull()?.times(1000L)?.coerceIn(2000L, 15000L)
+                ?: (5000L * (attempt + 1))
+            response.close()
+            attempt++
+            delay(retryAfterMs)
+        }
     }
 
     private suspend fun extractVideosFromUrl(url: String, qualityLabel: String): List<Video> = runCatching {
@@ -584,6 +649,10 @@ class WitAnime : Source() {
 
             url.contains("4shared.com") -> {
                 sharedExtractor.videosFromUrl(url, qualityLabel)?.let { listOf(it) } ?: emptyList()
+            }
+
+            url.contains("mega.nz") || url.contains("mega.co.nz") || url.contains("mega.io") -> {
+                megaExtractor.videosFromUrl(url, qualityLabel)
             }
 
             url.contains("mediafire.com") -> {
@@ -652,12 +721,6 @@ class WitAnime : Source() {
 
     // ============================== Settings ==============================
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
-        screen.addBaseUrlPreference(
-            preferences = preferences,
-            defaultUrl = PREF_BASE_URL_DEFAULT,
-            title = "Base URL",
-            key = PREF_BASE_URL_KEY,
-        )
         screen.addListPreference(
             key = PREF_QUALITY_KEY,
             title = "Preferred Quality",
@@ -698,8 +761,6 @@ class WitAnime : Source() {
     )
 
     companion object {
-        private const val PREF_BASE_URL_KEY = "pref_base_url"
-        private const val PREF_BASE_URL_DEFAULT = "https://witanime.site"
         private const val PREF_SERVER_KEY = "pref_server"
         private const val PREF_SERVER_DEFAULT = "auto"
         private const val PREF_QUALITY_KEY = "pref_quality"

@@ -2,6 +2,7 @@ package eu.kanade.tachiyomi.animeextension.en.anikage
 
 import androidx.preference.PreferenceScreen
 import aniyomi.lib.m3u8server.M3u8ServerManager
+import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
 import eu.kanade.tachiyomi.animesource.model.FetchType
@@ -13,37 +14,45 @@ import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.lib.playlistutils.PlaylistUtils
 import eu.kanade.tachiyomi.lib.universalextractor.UniversalExtractor
 import eu.kanade.tachiyomi.network.GET
-import eu.kanade.tachiyomi.network.interceptor.rateLimit
-import extensions.utils.Source
-import extensions.utils.addListPreference
-import extensions.utils.addSetPreference
-import extensions.utils.addSwitchPreference
-import extensions.utils.parseAs
+import keiyoushi.annotation.Source
+import keiyoushi.network.get
+import keiyoushi.network.rateLimit
+import keiyoushi.source.AniSource
+import keiyoushi.source.model.Related
+import keiyoushi.source.model.SAnimeUpdate
+import keiyoushi.source.model.VideoThumbnails
+import keiyoushi.utils.addListPreference
+import keiyoushi.utils.addSetPreference
+import keiyoushi.utils.addSwitchPreference
+import keiyoushi.utils.getPreferencesLazy
+import keiyoushi.utils.parseAs
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
-import kotlin.time.Duration.Companion.seconds
+import uy.kohesive.injekt.injectLazy
 
-class Anikage : Source() {
+@Source
+abstract class Anikage :
+    AniSource(),
+    ConfigurableAnimeSource {
 
-    override val name = "Anikage"
-
-    override val baseUrl = "https://anikage.cc"
-
-    private val apiUrl = "$baseUrl/api/media"
-
-    override val lang = "en"
+    private val apiUrl get() = "$baseUrl/api/media"
 
     override val supportsLatest = true
 
-    override val client: OkHttpClient by lazy {
-        network.client.newBuilder()
-            .rateLimit(permits = 4, period = 1.seconds)
-            .build()
-    }
+    override val hasRelatedAnime = true
+    override val relatedAnimeBySearch = true
+
+    private val preferences by getPreferencesLazy()
+    private val json: Json by injectLazy()
+
+    override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder = rateLimit(4)
 
     override fun headersBuilder(): Headers.Builder = super.headersBuilder()
         .set("Referer", "$baseUrl/")
@@ -133,31 +142,65 @@ class Anikage : Source() {
         return AnimesPage(animes, dto.hasNext)
     }
 
-    // =========================== Anime Details ============================
+    // ===================== Anime Details & Episodes =======================
 
-    override suspend fun getAnimeDetails(anime: SAnime): SAnime {
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate = coroutineScope {
         val slug = extractSlug(anime.url)
-        val response = client.newCall(GET("$apiUrl/anime/$slug", headers)).execute()
-        val dto = response.parseAs<DetailsResponseDto>()
-        return (dto.anime ?: AnimeItemDto(slug = slug)).toSAnime().apply {
-            initialized = true
+        val detailsDeferred = if (fetchDetails) {
+            async {
+                val dto = client.get("$apiUrl/anime/$slug", headers).parseAs<DetailsResponseDto>()
+                (dto.anime ?: AnimeItemDto(slug = slug)).toSAnime()
+            }
+        } else {
+            null
         }
+        val episodesDeferred = if (fetchEpisodes) {
+            async {
+                client.get("$apiUrl/anime/$slug/episodes", headers)
+                    .parseAs<List<EpisodeDto>>()
+                    .map { it.toSEpisode(slug) }
+                    .sortedByDescending { it.episode_number }
+            }
+        } else {
+            null
+        }
+
+        SAnimeUpdate(
+            anime = detailsDeferred?.await() ?: anime,
+            episodes = episodesDeferred?.await() ?: episodes,
+        )
     }
 
-    // ============================== Episodes ==============================
+    // =========================== Related Anime ============================
 
-    override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> {
+    override suspend fun fetchRelatedAnime(anime: SAnime): List<Related> {
         val slug = extractSlug(anime.url)
-        val response = client.newCall(GET("$apiUrl/anime/$slug/episodes", headers)).execute()
-        val episodes = response.parseAs<List<EpisodeDto>>()
-        return episodes
-            .map { it.toSEpisode(slug) }
-            .sortedByDescending { it.episode_number }
+        val dto = client.get("$apiUrl/anime/$slug", headers).parseAs<DetailsResponseDto>()
+        val currentSlug = dto.anime?.slug
+        val seen = mutableSetOf<String>()
+        if (!currentSlug.isNullOrBlank()) seen.add(currentSlug)
+
+        val items = dto.anime?.relations.orEmpty().mapNotNull { rel ->
+            val relSlug = rel.slug?.takeIf { it.isNotBlank() && seen.add(it) } ?: return@mapNotNull null
+            val relTitle = rel.title?.best()?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            SAnime.create().apply {
+                title = relTitle
+                url = relSlug
+                thumbnail_url = rel.coverImage ?: rel.bannerImage
+                fetch_type = FetchType.Episodes
+            }
+        }
+        return if (items.isNotEmpty()) listOf(Related("Related", items)) else emptyList()
     }
 
     // ============================ Video Links =============================
 
-    override suspend fun getHosterList(episode: SEpisode): List<Hoster> {
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> {
         val (slug, epNum) = parseEpisodeUrl(episode.url)
 
         val serverData = client.newCall(
@@ -192,7 +235,7 @@ class Anikage : Source() {
         )
     }
 
-    override suspend fun getVideoList(hoster: Hoster): List<Video> {
+    override suspend fun fetchVideoList(hoster: Hoster): List<Video> {
         val excludedServers = preferences.getStringSet(PREF_EXCLUDE_SERVERS_KEY, emptySet()) ?: emptySet()
         if (hoster.hosterName.lowercase() in excludedServers.map { it.lowercase() }) {
             return emptyList()
@@ -252,7 +295,7 @@ class Anikage : Source() {
                         videoTitle = prefix,
                         headers = streamHeaders,
                         subtitleTracks = tracks,
-                    ),
+                    ).withThumbnails(entry.thumbnailTrackUrl, referer),
                 )
             }
 
@@ -269,7 +312,8 @@ class Anikage : Source() {
             }.getOrDefault(emptyList())
 
             if (videos.isNotEmpty()) {
-                return if (entry.url.needsLocalProxy()) videos.viaLocalProxy(referer) else videos
+                val resolved = if (entry.url.needsLocalProxy()) videos.viaLocalProxy(referer) else videos
+                return resolved.map { it.withThumbnails(entry.thumbnailTrackUrl, referer) }
             }
         }
 
@@ -375,10 +419,14 @@ class Anikage : Source() {
         val subtitles = data.tracks
             .filter { it.kind == "captions" && !it.file.isNullOrBlank() }
             .map { Track(it.file!!, it.label ?: "Subtitle") }
+        val thumbnailTrackUrl = data.tracks
+            .firstOrNull { it.kind == "thumbnails" && !it.file.isNullOrBlank() }
+            ?.file
+            .orEmpty()
 
         val streamHeaders = refererHeaders("$embedHost/")
 
-        return runCatching {
+        val videos = runCatching {
             playlistUtils.extractFromHls(
                 playlistUrl = masterUrl,
                 referer = "$embedHost/",
@@ -397,6 +445,40 @@ class Anikage : Source() {
                 ),
             )
         }
+        return videos.map { it.withThumbnails(thumbnailTrackUrl, "$embedHost/") }
+    }
+
+    // ============================ Seek Previews ===========================
+
+    override suspend fun fetchVideoThumbnails(video: Video): VideoThumbnails? {
+        val internal = video.internalData
+        if (!internal.startsWith(THUMBNAILS_PREFIX)) return null
+        val payload = internal.removePrefix(THUMBNAILS_PREFIX)
+        val vttUrlStr = payload.substringBefore('\n')
+        val referer = payload.substringAfter('\n', "$baseUrl/")
+        val vttUrl = vttUrlStr.toHttpUrlOrNull() ?: return null
+        val vttHeaders = refererHeaders(referer)
+        return VideoThumbnails.fromVtt(network.client.get(vttUrl, vttHeaders))
+    }
+
+    private fun Video.withThumbnails(vttUrl: String, referer: String): Video {
+        if (vttUrl.isBlank()) return this
+        return Video(
+            videoUrl = videoUrl,
+            videoTitle = videoTitle,
+            resolution = resolution,
+            bitrate = bitrate,
+            headers = headers,
+            preferred = preferred,
+            subtitleTracks = subtitleTracks,
+            audioTracks = audioTracks,
+            timestamps = timestamps,
+            mpvArgs = mpvArgs,
+            ffmpegStreamArgs = ffmpegStreamArgs,
+            ffmpegVideoArgs = ffmpegVideoArgs,
+            internalData = "$THUMBNAILS_PREFIX$vttUrl\n$referer",
+            initialized = initialized,
+        )
     }
 
     override fun List<Video>.sortVideos(): List<Video> {
@@ -493,6 +575,7 @@ class Anikage : Source() {
 
         private const val DEFAULT_PROXY_URL = "https://og.bakayaro.live"
         private val PROXY_URL_REGEX by lazy { Regex(""""PUBLIC_PROXY_URL"\s*:\s*"([^"]+)"""") }
+        private const val THUMBNAILS_PREFIX = "vtt:"
     }
 }
 
@@ -541,6 +624,7 @@ data class StreamEntry(
     val label: String = "",
     val embedUrl: String = "",
     val subtitles: List<SubtitleEntry> = emptyList(),
+    val thumbnailTrackUrl: String = "",
 )
 
 @Serializable
@@ -600,6 +684,7 @@ data class AnimeItemDto(
     val year: Int? = null,
     val season: String? = null,
     val totalEpisodes: Int? = null,
+    val relations: List<RelationDto>? = null,
 ) {
     fun toSAnime(): SAnime = SAnime.create().apply {
         title = this@AnimeItemDto.title?.best().orEmpty()
@@ -632,6 +717,15 @@ data class AnimeItemDto(
 }
 
 @Serializable
+data class RelationDto(
+    val slug: String? = null,
+    val title: TitleDto? = null,
+    val coverImage: String? = null,
+    val bannerImage: String? = null,
+    val relationType: String? = null,
+)
+
+@Serializable
 data class EpisodeDto(
     val number: Float? = null,
     val title: String? = null,
@@ -651,6 +745,7 @@ data class EpisodeDto(
         preview_url = image
         summary = description
         date_upload = parseDate(airDate)
+        fillermark = isFiller == true
     }
 
     private fun parseDate(date: String?): Long {
@@ -701,6 +796,13 @@ data class SourcesResponseDto(
 
     fun toStreamEntries(lang: String, proxyBase: String): List<StreamEntry> {
         val labels = labelsByUrl()
+        val thumbnailTrackUrl = subtitles
+            .firstOrNull { it.kind.equals("thumbnails", ignoreCase = true) }
+            ?.let { sub ->
+                val raw = sub.file ?: sub.url ?: return@let ""
+                resolveProxyUrl(raw, isM3U8 = false, proxyBase = proxyBase)
+            }
+            .orEmpty()
         val tracks = captionTracks().mapNotNull { sub ->
             val raw = sub.file ?: sub.url ?: return@mapNotNull null
             val resolved = resolveProxyUrl(raw, isM3U8 = false, proxyBase = proxyBase)
@@ -726,6 +828,7 @@ data class SourcesResponseDto(
                 label = src.embedUrl?.let { labels[it] } ?: src.server ?: src.quality.orEmpty(),
                 embedUrl = embedUrl,
                 subtitles = tracks,
+                thumbnailTrackUrl = thumbnailTrackUrl,
             )
         }
     }

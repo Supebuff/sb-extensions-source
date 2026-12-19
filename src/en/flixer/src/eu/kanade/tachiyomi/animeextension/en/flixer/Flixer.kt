@@ -1,10 +1,7 @@
 package eu.kanade.tachiyomi.animeextension.en.flixer
 
-import android.app.Application
-import android.content.SharedPreferences
 import android.net.Uri
 import android.util.Base64
-import androidx.preference.ListPreference
 import androidx.preference.PreferenceScreen
 import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
@@ -17,40 +14,39 @@ import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.lib.playlistutils.PlaylistUtils
 import eu.kanade.tachiyomi.lib.vidsrcextractor.VidsrcExtractor
 import eu.kanade.tachiyomi.network.GET
-import eu.kanade.tachiyomi.network.interceptor.rateLimit
-import extensions.utils.Source
-import extensions.utils.addListPreference
-import extensions.utils.getPreferencesLazy
-import extensions.utils.parseAs
+import keiyoushi.annotation.Source
+import keiyoushi.network.get
+import keiyoushi.network.rateLimit
+import keiyoushi.source.AniSource
+import keiyoushi.source.model.SAnimeUpdate
+import keiyoushi.utils.addListPreference
+import keiyoushi.utils.getPreferencesLazy
+import keiyoushi.utils.parallelMap
+import keiyoushi.utils.parseAs
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
 import okhttp3.Headers
 import okhttp3.OkHttpClient
-import uy.kohesive.injekt.Injekt
-import uy.kohesive.injekt.api.get
-import java.security.Key
+import uy.kohesive.injekt.injectLazy
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 import kotlin.time.Duration.Companion.seconds
 
-class Flixer :
-    Source(),
+@Source
+abstract class Flixer :
+    AniSource(),
     ConfigurableAnimeSource {
-
-    override val name = "Flixer"
-
-    override val baseUrl = "https://flixer.gd"
 
     private val apiBaseUrl = "https://plsdontscrapemelove.flixer.gd/api/tmdb"
 
-    override val lang = "en"
-
     override val supportsLatest = true
 
-    override val client: OkHttpClient by lazy {
-        network.client.newBuilder()
-            .rateLimit(permits = 4, period = 1.seconds)
-            .build()
-    }
+    private val preferences by getPreferencesLazy()
+    private val json: Json by injectLazy()
+
+    override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder = rateLimit(permits = 4, period = 1.seconds)
 
     override fun headersBuilder(): Headers.Builder = super.headersBuilder()
         .add("Referer", "$baseUrl/")
@@ -62,27 +58,25 @@ class Flixer :
     private val hlsServer by lazy { FlixerHlsServer(client) }
 
     // ============================== Popular ===============================
-    override suspend fun getPopularAnime(page: Int): AnimesPage {
+    override suspend fun getPopularAnime(page: Int): AnimesPage = withContext(Dispatchers.IO) {
         val request = GET("$apiBaseUrl/trending/all/day?page=$page", headers)
-        val response = client.newCall(request).execute()
-        val dto = response.parseAs<SearchResponseDto>(json)
+        val dto = client.newCall(request).execute().use { it.parseAs<SearchResponseDto>(json) }
         val animes = (dto.results ?: emptyList()).mapNotNull { it.toSAnime() }
         val hasNext = (dto.page ?: page) < (dto.total_pages ?: page)
-        return AnimesPage(animes, hasNext)
+        AnimesPage(animes, hasNext)
     }
 
     // ============================== Latest ================================
-    override suspend fun getLatestUpdates(page: Int): AnimesPage {
+    override suspend fun getLatestUpdates(page: Int): AnimesPage = withContext(Dispatchers.IO) {
         val request = GET("$apiBaseUrl/discover/movie?page=$page&sort_by=primary_release_date.desc&vote_count.gte=10", headers)
-        val response = client.newCall(request).execute()
-        val dto = response.parseAs<SearchResponseDto>(json)
+        val dto = client.newCall(request).execute().use { it.parseAs<SearchResponseDto>(json) }
         val animes = (dto.results ?: emptyList()).mapNotNull { it.toSAnime() }
         val hasNext = (dto.page ?: page) < (dto.total_pages ?: page)
-        return AnimesPage(animes, hasNext)
+        AnimesPage(animes, hasNext)
     }
 
     // =============================== Search ===============================
-    override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage {
+    override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage = withContext(Dispatchers.IO) {
         val request = if (query.isNotBlank()) {
             GET("$apiBaseUrl/search/multi?query=${Uri.encode(query)}&page=$page", headers)
         } else {
@@ -124,119 +118,130 @@ class Flixer :
             GET(endpoint, headers)
         }
 
-        val response = client.newCall(request).execute()
-        val dto = response.parseAs<SearchResponseDto>(json)
+        val dto = client.newCall(request).execute().use { it.parseAs<SearchResponseDto>(json) }
         val animes = (dto.results ?: emptyList()).mapNotNull { it.toSAnime() }
         val hasNext = (dto.page ?: page) < (dto.total_pages ?: page)
-        return AnimesPage(animes, hasNext)
+        AnimesPage(animes, hasNext)
     }
 
     override fun getFilterList(): AnimeFilterList = Filters.getFilterList()
 
-    // =========================== Anime Details ============================
-    override suspend fun getAnimeDetails(anime: SAnime): SAnime {
-        val isMovie = anime.url.contains("movie")
-        val id = anime.url.substringAfterLast("/").substringBefore("?")
-        val endpoint = if (isMovie) "$apiBaseUrl/movie/$id" else "$apiBaseUrl/tv/$id"
-
-        return try {
-            val response = client.newCall(GET(endpoint, headers)).execute()
-            if (isMovie) {
-                val details = response.parseAs<MovieDetailsDto>(json)
-                details.toSAnime(anime.url)
-            } else {
-                val details = response.parseAs<TvDetailsDto>(json)
-                details.toSAnime(anime.url)
-            }
-        } catch (_: Exception) {
-            anime
-        }.apply {
-            initialized = true
-        }
-    }
-
-    // ============================== Episodes ==============================
-    override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> {
+    // ==================== Anime Details & Episodes ========================
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate = withContext(Dispatchers.IO) {
         val isMovie = anime.url.contains("movie")
         val id = anime.url.substringAfterLast("/").substringBefore("?")
 
         if (isMovie) {
-            return listOf(
-                SEpisode.create().apply {
-                    name = "Full Movie"
-                    episode_number = 1.0f
-                    url = if (anime.url.startsWith("/")) anime.url else "/movie/$id"
-                },
-            )
-        }
-
-        val episodeList = mutableListOf<SEpisode>()
-        try {
-            val tvResponse = client.newCall(GET("$apiBaseUrl/tv/$id", headers)).execute()
-            val tvDetails = tvResponse.parseAs<TvDetailsDto>(json)
-            val seasons = tvDetails.seasons ?: emptyList()
-            val validSeasons = seasons.filter {
-                val sNum = it.season_number ?: 0
-                sNum > 0 && (it.episode_count ?: 0) > 0
-            }.ifEmpty {
-                seasons.filter { (it.episode_count ?: 0) > 0 }
-            }
-
-            for (season in validSeasons) {
-                val seasonNum = season.season_number ?: 1
-                val count = season.episode_count ?: 1
-                var loadedFromApi = false
-
+            val updatedAnime = if (fetchDetails) {
                 try {
-                    val seasonRes = client.newCall(GET("$apiBaseUrl/tv/$id/season/$seasonNum", headers)).execute()
-                    val seasonDetails = seasonRes.parseAs<SeasonDetailsDto>(json)
-                    val eps = seasonDetails.episodes ?: emptyList()
-                    if (eps.isNotEmpty()) {
-                        eps.forEach { ep ->
-                            episodeList.add(ep.toSEpisode(id.toLong(), seasonNum))
-                        }
-                        loadedFromApi = true
+                    client.newCall(GET("$apiBaseUrl/movie/$id", headers)).execute().use {
+                        it.parseAs<MovieDetailsDto>(json).toSAnime(anime.url)
                     }
-                } catch (_: Exception) {}
-
-                if (!loadedFromApi && count > 0) {
-                    for (epNum in 1..count) {
-                        episodeList.add(
-                            SEpisode.create().apply {
-                                name = "S$seasonNum E$epNum - Episode $epNum"
-                                episode_number = epNum.toFloat()
-                                url = "/tv/$id?season=$seasonNum&episode=$epNum"
-                                scanlator = "Season $seasonNum"
-                            },
-                        )
-                    }
+                } catch (_: Exception) {
+                    anime
                 }
+            } else {
+                null
             }
+
+            val updatedEpisodes = if (fetchEpisodes) {
+                listOf(
+                    SEpisode.create().apply {
+                        name = "Full Movie"
+                        episode_number = 1.0f
+                        url = if (anime.url.startsWith("/")) anime.url else "/movie/$id"
+                    },
+                )
+            } else {
+                null
+            }
+
+            return@withContext SAnimeUpdate(updatedAnime ?: anime, updatedEpisodes ?: episodes)
+        }
+
+        val tvDetails = try {
+            client.get("$apiBaseUrl/tv/$id", headers).use { it.parseAs<TvDetailsDto>(json) }
         } catch (_: Exception) {
-            return listOf(
-                SEpisode.create().apply {
-                    name = "Full Movie / Episode 1"
-                    episode_number = 1.0f
-                    url = "/movie/$id"
-                },
-            )
+            null
         }
 
-        if (episodeList.isEmpty()) {
-            episodeList.add(
-                SEpisode.create().apply {
-                    name = "Episode 1"
-                    episode_number = 1.0f
-                    url = "/tv/$id?season=1&episode=1"
-                },
-            )
+        val updatedAnime = if (fetchDetails) {
+            tvDetails?.toSAnime(anime.url) ?: anime
+        } else {
+            null
         }
 
-        return episodeList.distinctBy { it.url }.reversed()
+        val updatedEpisodes = if (fetchEpisodes) {
+            if (tvDetails == null) {
+                listOf(
+                    SEpisode.create().apply {
+                        name = "Full Movie / Episode 1"
+                        episode_number = 1.0f
+                        url = "/movie/$id"
+                    },
+                )
+            } else {
+                val seasons = tvDetails.seasons ?: emptyList()
+                val validSeasons = seasons.filter {
+                    val sNum = it.season_number ?: 0
+                    sNum > 0 && (it.episode_count ?: 0) > 0
+                }.ifEmpty {
+                    seasons.filter { (it.episode_count ?: 0) > 0 }
+                }
+
+                val epList = validSeasons.parallelMap { season ->
+                    val seasonNum = season.season_number ?: 1
+                    val count = season.episode_count ?: 1
+                    val seasonEpisodes = try {
+                        client.get("$apiBaseUrl/tv/$id/season/$seasonNum", headers).use { seasonRes ->
+                            val seasonDetails = seasonRes.parseAs<SeasonDetailsDto>(json)
+                            val eps = seasonDetails.episodes ?: emptyList()
+                            eps.map { ep -> ep.toSEpisode(id.toLong(), seasonNum) }
+                        }
+                    } catch (_: Exception) {
+                        emptyList()
+                    }
+
+                    seasonEpisodes.ifEmpty {
+                        if (count > 0) {
+                            (1..count).map { epNum ->
+                                SEpisode.create().apply {
+                                    name = "S$seasonNum E$epNum - Episode $epNum"
+                                    episode_number = epNum.toFloat()
+                                    url = "/tv/$id?season=$seasonNum&episode=$epNum"
+                                    scanlator = "Season $seasonNum"
+                                }
+                            }
+                        } else {
+                            emptyList()
+                        }
+                    }
+                }.flatten()
+
+                epList.ifEmpty {
+                    listOf(
+                        SEpisode.create().apply {
+                            name = "Episode 1"
+                            episode_number = 1.0f
+                            url = "/tv/$id?season=1&episode=1"
+                        },
+                    )
+                }.distinctBy { it.url }.reversed()
+            }
+        } else {
+            null
+        }
+
+        SAnimeUpdate(updatedAnime ?: anime, updatedEpisodes ?: episodes)
     }
 
     // ============================ Dynamic Hoster Discovery =============================
-    override suspend fun getHosterList(episode: SEpisode): List<Hoster> {
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> = withContext(Dispatchers.IO) {
         val isMovie = episode.url.contains("movie")
         val id = if (isMovie) {
             episode.url.substringAfterLast("/").substringBefore("?")
@@ -251,15 +256,15 @@ class Flixer :
         val path = if (isMovie) "movie/$id" else "tv/$id/$season/$ep"
         val hosters = mutableListOf<Hoster>()
 
-        val vidrockHeaders = Headers.Builder()
-            .add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-            .add("Referer", "https://vidrock.ru/")
-            .add("Origin", "https://vidrock.ru")
+        val vidrockHeaders = headers.newBuilder()
+            .set("Referer", "https://vidrock.ru/")
+            .set("Origin", "https://vidrock.ru")
             .build()
 
         try {
-            val apiRes = client.newCall(GET("https://vidrock.ru/api/$path", vidrockHeaders)).execute()
-            val serverMap = apiRes.parseAs<Map<String, VidrockServerDto?>>(json)
+            val serverMap = client.newCall(GET("https://vidrock.ru/api/$path", vidrockHeaders)).execute().use { apiRes ->
+                apiRes.parseAs<Map<String, VidrockServerDto?>>(json)
+            }
 
             serverMap.forEach { (serverName, dto) ->
                 if (dto?.url != null) {
@@ -287,7 +292,7 @@ class Flixer :
 
         hosters.add(Hoster(hosterName = "Server (VidSrc)", hosterUrl = "vidsrc:$path"))
 
-        return orderHostersByPref(hosters)
+        orderHostersByPref(hosters)
     }
 
     private fun orderHostersByPref(hosters: List<Hoster>): List<Hoster> {
@@ -296,7 +301,7 @@ class Flixer :
     }
 
     // ============================ Inside Folder: 100% Working Stream Extraction =============================
-    override suspend fun getVideoList(hoster: Hoster): List<Video> {
+    override suspend fun fetchVideoList(hoster: Hoster): List<Video> = withContext(Dispatchers.IO) {
         val rawUrl = hoster.hosterUrl
         val subTracks = mutableListOf<Track>()
 
@@ -333,9 +338,8 @@ class Flixer :
                 } else {
                     "https://vidfast.pro/wyzie?id=$id&season=$season&episode=$ep"
                 }
-                val subReq = GET(wyzieUrl, Headers.headersOf("User-Agent", "Mozilla/5.0", "Referer", "https://vidfast.pro/"))
-                val subRes = client.newCall(subReq).execute()
-                val subList = subRes.parseAs<List<SubtitleDto>>(json)
+                val subReq = GET(wyzieUrl, headers.newBuilder().set("Referer", "https://vidfast.pro/").build())
+                val subList = client.newCall(subReq).execute().use { it.parseAs<List<SubtitleDto>>(json) }
                 subList.forEach { sub ->
                     val subUrl = sub.url ?: sub.file
                     val subLabel = sub.display ?: sub.label ?: sub.language ?: "Subtitle"
@@ -348,9 +352,8 @@ class Flixer :
             // 2. Fetch Subtitles from SubVdrk
             try {
                 val subPath = if (isMovie) "movie/$id" else "tv/$id/$season/$ep"
-                val subReq = GET("https://sub.vdrk.site/v2/$subPath", Headers.headersOf("User-Agent", "Mozilla/5.0", "Referer", "https://vidrock.ru/"))
-                val subRes = client.newCall(subReq).execute()
-                val subList = subRes.parseAs<List<SubtitleDto>>(json)
+                val subReq = GET("https://sub.vdrk.site/v2/$subPath", headers.newBuilder().set("Referer", "https://vidrock.ru/").build())
+                val subList = client.newCall(subReq).execute().use { it.parseAs<List<SubtitleDto>>(json) }
                 subList.forEach { sub ->
                     val subUrl = sub.file ?: sub.url
                     val subLabel = sub.display ?: sub.label ?: sub.language ?: "Subtitle"
@@ -370,15 +373,15 @@ class Flixer :
                 val targetServer = parts.getOrNull(0) ?: "Nova"
                 val vPath = parts.getOrNull(1) ?: ""
 
-                val vidrockHeaders = Headers.Builder()
-                    .add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-                    .add("Referer", "https://vidrock.ru/")
-                    .add("Origin", "https://vidrock.ru")
+                val vidrockHeaders = headers.newBuilder()
+                    .set("Referer", "https://vidrock.ru/")
+                    .set("Origin", "https://vidrock.ru")
                     .build()
 
                 try {
-                    val apiRes = client.newCall(GET("https://vidrock.ru/api/$vPath", vidrockHeaders)).execute()
-                    val serverMap = apiRes.parseAs<Map<String, VidrockServerDto?>>(json)
+                    val serverMap = client.newCall(GET("https://vidrock.ru/api/$vPath", vidrockHeaders)).execute().use {
+                        it.parseAs<Map<String, VidrockServerDto?>>(json)
+                    }
                     val serverDto = serverMap[targetServer] ?: serverMap.values.filterNotNull().firstOrNull()
 
                     if (serverDto?.url != null) {
@@ -386,8 +389,9 @@ class Flixer :
                         if (streamUrl.isNotBlank()) {
                             if (targetServer.equals("Astra", ignoreCase = true)) {
                                 // Direct MP4 playlist json
-                                val astraRes = client.newCall(GET(streamUrl, vidrockHeaders)).execute()
-                                val astraItems = astraRes.parseAs<List<AstraItemDto>>(json)
+                                val astraItems = client.newCall(GET(streamUrl, vidrockHeaders)).execute().use {
+                                    it.parseAs<List<AstraItemDto>>(json)
+                                }
                                 astraItems.forEach { item ->
                                     if (!item.url.isNullOrBlank()) {
                                         val res = item.resolution ?: 720
@@ -453,7 +457,7 @@ class Flixer :
             )
         }
 
-        return hlsServer.proxyVideos(cleanedList).sortVideos()
+        hlsServer.proxyVideos(cleanedList).sortVideos()
     }
 
     private fun decryptVidrock(b64url: String): String {

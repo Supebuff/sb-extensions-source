@@ -2,6 +2,8 @@ package eu.kanade.tachiyomi.animeextension.en.fouranimo
 
 import eu.kanade.tachiyomi.animesource.model.Video
 import fi.iki.elonen.NanoHTTPD
+import fi.iki.elonen.NanoHTTPD.IHTTPSession
+import fi.iki.elonen.NanoHTTPD.Response
 import fi.iki.elonen.NanoHTTPD.Response.Status
 import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -11,7 +13,7 @@ import java.io.ByteArrayInputStream
 import java.io.IOException
 import java.net.URLEncoder
 
-object FourAnimoHlsServer : NanoHTTPD(0) {
+object FourAnimoHlsServer : NanoHTTPD("127.0.0.1", 0) {
 
     val port: Int
         get() = super.getListeningPort()
@@ -142,9 +144,18 @@ object FourAnimoHlsServer : NanoHTTPD(0) {
     private fun Video.copyWithLocalUrl(localUrl: String): Video = Video(
         videoUrl = localUrl,
         videoTitle = videoTitle,
+        resolution = resolution,
+        bitrate = bitrate,
+        headers = headers,
+        preferred = preferred,
         subtitleTracks = subtitleTracks,
         audioTracks = audioTracks,
-        headers = headers,
+        timestamps = timestamps,
+        mpvArgs = mpvArgs,
+        ffmpegStreamArgs = ffmpegStreamArgs,
+        ffmpegVideoArgs = ffmpegVideoArgs,
+        internalData = internalData,
+        initialized = initialized,
     )
 
     private fun fetchString(url: String, headers: Headers): String {

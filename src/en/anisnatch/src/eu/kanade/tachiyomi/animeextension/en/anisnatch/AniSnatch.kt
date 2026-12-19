@@ -14,10 +14,13 @@ import eu.kanade.tachiyomi.animesource.model.Track
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.lib.playlistutils.PlaylistUtils
 import eu.kanade.tachiyomi.network.POST
-import extensions.utils.Source
+import keiyoushi.annotation.Source
+import keiyoushi.source.AniSource
+import keiyoushi.source.model.SAnimeUpdate
 import keiyoushi.utils.addListPreference
 import keiyoushi.utils.addSetPreference
 import keiyoushi.utils.addSwitchPreference
+import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parallelCatchingFlatMap
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -33,19 +36,21 @@ import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
+import uy.kohesive.injekt.injectLazy
 import java.io.ByteArrayInputStream
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.zip.GZIPInputStream
 
-class AniSnatch :
-    Source(),
+@Source
+abstract class AniSnatch :
+    AniSource(),
     ConfigurableAnimeSource {
 
-    override val name = "AniSnatch"
-    override val baseUrl = "https://anisnatch.top"
-    override val lang = "en"
     override val supportsLatest = true
+
+    private val preferences by getPreferencesLazy()
+    private val json: Json by injectLazy()
 
     // ─── Dynamic Crypto Config ───────────────────────────────────────────────
 
@@ -70,7 +75,7 @@ class AniSnatch :
             try {
                 val request = okhttp3.Request.Builder()
                     .url(baseUrl)
-                    .headers(headers.newBuilder().set("User-Agent", USER_AGENT).build())
+                    .headers(headers)
                     .build()
                 val response = client.newCall(request).execute()
                 val html = response.body.string()
@@ -94,7 +99,7 @@ class AniSnatch :
                     (tBytes[i].toInt() xor xorKey[i % xorKey.size].toInt()).toByte()
                 }
 
-                val jsonObj = Json.parseToJsonElement(String(decrypted, Charsets.UTF_8)).jsonObject
+                val jsonObj = json.parseToJsonElement(String(decrypted, Charsets.UTF_8)).jsonObject
                 smcAlphabet = jsonObj["key"]?.jsonPrimitive?.content
                 val markArr = jsonObj["mark"]?.jsonArray
                 if (markArr != null) {
@@ -233,9 +238,6 @@ class AniSnatch :
             Pair("DUB", "2"),
         )
 
-        const val USER_AGENT =
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-
         private const val MEGAPLAY_AES_KEY = "i?LMTAx0Q6,:}50U"
         private const val MEGAPLAY_AES_IV = "W0;27ToaUpl_P%'c"
 
@@ -285,7 +287,7 @@ class AniSnatch :
                 javax.crypto.spec.IvParameterSpec(ivBytes),
             )
             val plain = cipher.doFinal(raw).toString(Charsets.UTF_8)
-            val plainObj = Json.parseToJsonElement(plain).jsonObject
+            val plainObj = json.parseToJsonElement(plain).jsonObject
             plainObj["file"]?.jsonPrimitive?.content ?: ""
         } catch (_: Exception) {
             ""
@@ -402,7 +404,6 @@ class AniSnatch :
         val requestHeaders = headers.newBuilder()
             .set("Content-Type", "application/json")
             .set("Accept", "*/*")
-            .set("User-Agent", USER_AGENT)
             .set("Referer", "$baseUrl/")
             .build()
         val requestBody = payloadJson.toRequestBody("application/json".toMediaType())
@@ -422,7 +423,7 @@ class AniSnatch :
                 }
                 return null
             }
-            val jsonObj = Json.parseToJsonElement(String(decrypted, Charsets.UTF_8)).jsonObject
+            val jsonObj = json.parseToJsonElement(String(decrypted, Charsets.UTF_8)).jsonObject
             val success = jsonObj["success"]?.jsonPrimitive?.booleanOrNull ?: true
             val msg = jsonObj["message"]?.jsonPrimitive?.content ?: ""
             if (!success && msg.contains("Session expired", ignoreCase = true) && !isRetry) {
@@ -636,12 +637,27 @@ class AniSnatch :
         fun getSelectedValue() = LANGUAGE[state].second
     }
 
-    // ─── Details ──────────────────────────────────────────────────────────────
+    // ─── Details & Episodes ───────────────────────────────────────────────────
 
-    override suspend fun getAnimeDetails(anime: SAnime): SAnime {
-        val animeId = anime.url.toIntOrNull() ?: return anime
-        val data = apiPost("api/anime", mapOf("id" to animeId)) ?: return anime
-        val info = (data["data"] as? JsonObject)?.get("anime") as? JsonObject ?: return anime
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate {
+        if (!fetchDetails && !fetchEpisodes) return SAnimeUpdate(anime, episodes)
+        val animeId = anime.url.toIntOrNull() ?: return SAnimeUpdate(anime, episodes)
+        val data = apiPost("api/anime", mapOf("id" to animeId))
+        val dataObj = data?.get("data") as? JsonObject
+        val info = dataObj?.get("anime") as? JsonObject
+
+        val updatedAnime = if (fetchDetails) parseAnimeDetails(anime, info) else anime
+        val updatedEpisodes = if (fetchEpisodes) parseEpisodeList(animeId, dataObj, info) else episodes
+        return SAnimeUpdate(updatedAnime, updatedEpisodes)
+    }
+
+    private fun parseAnimeDetails(anime: SAnime, info: JsonObject?): SAnime {
+        if (info == null) return anime
 
         val title = info["title_en"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
             ?: info["title"]?.jsonPrimitive?.content ?: anime.title
@@ -681,7 +697,6 @@ class AniSnatch :
             genre = genresRaw
             status = animeStatus
             author = studio.ifBlank { null }
-            initialized = true
         }
     }
 
@@ -703,12 +718,7 @@ class AniSnatch :
         return 0L
     }
 
-    override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> {
-        val animeId = anime.url.toIntOrNull() ?: return emptyList()
-        val data = apiPost("api/anime", mapOf("id" to animeId))
-        val dataObj = data?.get("data") as? JsonObject
-        val info = dataObj?.get("anime") as? JsonObject
-
+    private fun parseEpisodeList(animeId: Int, dataObj: JsonObject?, info: JsonObject?): List<SEpisode> {
         val lastEp = info?.get("lastep")?.jsonPrimitive?.content?.toIntOrNull() ?: 0
 
         val showThumbnails = preferences.getBoolean(PREF_SHOW_THUMBNAILS_KEY, true)
@@ -789,7 +799,7 @@ class AniSnatch :
     private val playlistUtils by lazy { PlaylistUtils(client, headers) }
     private val m3u8Integration by lazy { M3u8Integration(client) }
 
-    override suspend fun getHosterList(episode: SEpisode): List<Hoster> {
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> {
         val parts = episode.url.split("|")
         val animeId = parts.getOrNull(0)?.toIntOrNull() ?: return emptyList()
         val epNum = parts.getOrNull(1)?.toIntOrNull() ?: return emptyList()
@@ -837,7 +847,7 @@ class AniSnatch :
         )
     }
 
-    override suspend fun getVideoList(hoster: Hoster): List<Video> {
+    override suspend fun fetchVideoList(hoster: Hoster): List<Video> {
         val serverName = hoster.hosterName
         val sourcesEncoded = hoster.hosterUrl.split(",")
 
@@ -878,7 +888,6 @@ class AniSnatch :
                 .url(videoUrl)
                 .headers(
                     headers.newBuilder()
-                        .set("User-Agent", USER_AGENT)
                         .set("Referer", "$baseUrl/")
                         .build(),
                 )
@@ -907,7 +916,6 @@ class AniSnatch :
                     .url(targetUrl)
                     .headers(
                         headers.newBuilder()
-                            .set("User-Agent", USER_AGENT)
                             .set("Referer", videoUrl)
                             .build(),
                     )
@@ -937,7 +945,6 @@ class AniSnatch :
 
         val origin = targetUrl.toHttpUrlOrNull()?.let { "${it.scheme}://${it.host}" } ?: ""
         val streamHeaders = headers.newBuilder()
-            .set("User-Agent", USER_AGENT)
             .set("Referer", targetUrl)
             .apply {
                 if (origin.isNotEmpty()) set("Origin", origin)
@@ -1141,7 +1148,7 @@ class AniSnatch :
                     .url(playerUrl)
                     .headers(
                         headers.newBuilder()
-                            .set("User-Agent", USER_AGENT)
+                            .set("User-Agent", headers["User-Agent"] ?: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
                             .set("Referer", "$baseUrl/")
                             .build(),
                     )
@@ -1155,7 +1162,6 @@ class AniSnatch :
 
             val origin = playerUrl.toHttpUrlOrNull()?.let { "${it.scheme}://${it.host}" } ?: ""
             val streamHeaders = headers.newBuilder()
-                .set("User-Agent", USER_AGENT)
                 .set("Referer", playerUrl)
                 .apply {
                     if (origin.isNotEmpty()) set("Origin", origin)

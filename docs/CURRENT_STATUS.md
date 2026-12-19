@@ -2,6 +2,12 @@
 
 最後核對於 **2026-12-01（Asia/Taipei）**。X1hub 16.7 已完成固定簽名及發布，Windows 網關健康檢查成功。手機環境依使用者回報，最新 ADB 安裝版本核對及首幀量測來自 2026-11-18。
 
+## 2026-12-19 上游更新檢查
+
+- [公開索引](https://github.com/Supebuff/sb-extensions-source/blob/repo/index.min.json)仍是 **X1hub 16.7／木瓜 16.6**；本次未重新核對手機安裝版本。
+- [上游比較](https://github.com/Supebuff/sb-extensions-source/compare/dev...salmanbappi:master)：以 fork `46d2baef` 與上游 `de5ee2db` 預演合併，雙方各有 66／218 個獨有提交。七個衝突涉及 CI、README、忽略規則以及 URL 工具與對應測試。
+- 上游整合尚未完成。正式分支、發佈索引與簽名未變更；合併前先驗證固定簽名與發佈流程、兩個模組的建置，以及 Animiru／Animetail 手機實測。
+
 ## 目前方向
 
 - 以實體手機上的 **Animiru／Animetail** 為主要相容與測試目標。Animetail 已回報 WebView 正常；Animiru 的實際建置版本待補。

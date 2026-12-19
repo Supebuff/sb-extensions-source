@@ -1,7 +1,5 @@
 package eu.kanade.tachiyomi.animeextension.bn.nowhdtime
 
-import android.app.Application
-import android.content.SharedPreferences
 import androidx.preference.PreferenceScreen
 import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilter
@@ -13,20 +11,24 @@ import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.util.asJsoup
-import extensions.utils.Source
-import extensions.utils.get
-import keiyoushi.utils.addBaseUrlPreference
+import keiyoushi.annotation.Source
+import keiyoushi.source.AniSource
+import keiyoushi.source.model.SAnimeUpdate
 import keiyoushi.utils.addListPreference
 import keiyoushi.utils.addSwitchPreference
+import keiyoushi.utils.get
+import keiyoushi.utils.getPreferencesLazy
+import keiyoushi.utils.parseAs
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import okhttp3.Headers
 import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
-import okhttp3.Response
 import org.jsoup.nodes.Document
+import uy.kohesive.injekt.injectLazy
 import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Locale
@@ -34,55 +36,39 @@ import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
-class Nowhdtime :
-    Source(),
+@Source
+abstract class Nowhdtime :
+    AniSource(),
     ConfigurableAnimeSource {
-    override val name = "Nowhdtime"
-    override val baseUrl: String
-        get() = preferences.getString(PREF_DOMAIN_KEY, PREF_DOMAIN_DEFAULT) ?: PREF_DOMAIN_DEFAULT
-    override val lang = "bn"
+
     override val supportsLatest = true
-    override val id: Long = 673928172938476251L
 
-    private val jsonParser by lazy {
-        Json {
-            ignoreUnknownKeys = true
-            isLenient = true
-        }
-    }
-
-    override val client: OkHttpClient = network.client.newBuilder()
-        .addInterceptor { chain ->
-            val request = chain.request().newBuilder()
-                .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36")
-                .build()
-            chain.proceed(request)
-        }
-        .build()
+    private val preferences by getPreferencesLazy()
+    private val json: Json by injectLazy()
 
     override suspend fun getPopularAnime(page: Int): AnimesPage = getSearchAnime(page, "", AnimeFilterList())
     override suspend fun getLatestUpdates(page: Int): AnimesPage = getSearchAnime(page, "", AnimeFilterList())
 
-    override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage = if (query.isNotBlank()) {
-        val response = client.newCall(GET("$baseUrl/search?search=${URLEncoder.encode(query, "UTF-8")}")).execute()
-        val doc = response.asJsoup()
-        val items = parseAnimeList(doc)
-        AnimesPage(items, false)
-    } else {
-        var category = "movies"
-        filters.forEach { filter ->
-            if (filter is CategoryFilter) {
-                if (filter.state == 1) {
-                    category = "tv-shows"
+    override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage = withContext(Dispatchers.IO) {
+        if (query.isNotBlank()) {
+            val doc = client.newCall(GET("$baseUrl/search?search=${URLEncoder.encode(query, "UTF-8")}", headers)).execute().use { it.asJsoup() }
+            val items = parseAnimeList(doc)
+            AnimesPage(items, false)
+        } else {
+            var category = "movies"
+            filters.forEach { filter ->
+                if (filter is CategoryFilter) {
+                    if (filter.state == 1) {
+                        category = "tv-shows"
+                    }
                 }
             }
+            val url = if (page == 1) "$baseUrl/$category" else "$baseUrl/$category?page=$page"
+            val doc = client.newCall(GET(url, headers)).execute().use { it.asJsoup() }
+            val items = parseAnimeList(doc)
+            val hasNextPage = doc.selectFirst("a[href*=\"page=${page + 1}\"]") != null
+            AnimesPage(items, hasNextPage)
         }
-        val url = if (page == 1) "$baseUrl/$category" else "$baseUrl/$category?page=$page"
-        val response = client.newCall(GET(url)).execute()
-        val doc = response.asJsoup()
-        val items = parseAnimeList(doc)
-        val hasNextPage = doc.selectFirst("a[href*=\"page=${page + 1}\"]") != null
-        AnimesPage(items, hasNextPage)
     }
 
     private fun parseAnimeList(doc: Document): List<SAnime> {
@@ -98,31 +84,104 @@ class Nowhdtime :
         }
     }
 
-    override suspend fun getAnimeDetails(anime: SAnime): SAnime {
-        val response = client.newCall(GET("$baseUrl${anime.url}")).execute()
-        val doc = response.asJsoup()
-        return anime.apply {
-            val infoSpans = doc.select("div.mb-4.flex.items-center.flex-wrap.gap-2.text-sm > span")
-            val rawDesc = doc.selectFirst("p.text-gray-300")?.text()
-            val scoreVal = infoSpans.firstOrNull { it.text().contains("IMDB", ignoreCase = true) }
-                ?.text()?.substringAfter("IMDB:")?.trim()?.substringBefore("/")?.toDoubleOrNull()
-
-            val scorePosition = preferences.getString(PREF_SCORE_POSITION_KEY, "top") ?: "top"
-            description = buildDescription(rawDesc, scoreVal, scorePosition)
-
-            genre = infoSpans.map { it.text().trim() }
-                .filter { text ->
-                    !text.contains("IMDB", ignoreCase = true) &&
-                        !text.contains("Season", ignoreCase = true) &&
-                        !text.contains("/") &&
-                        !text.matches(Regex("""\d+m|\d+h.*"""))
-                }
-                .joinToString(", ")
-
-            author = doc.selectFirst("span:contains(Director:) + span")?.text()
-            status = if (anime.url.contains("/movie/")) SAnime.COMPLETED else SAnime.UNKNOWN
-            initialized = true
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate {
+        if (!fetchDetails && !fetchEpisodes) {
+            return SAnimeUpdate(anime, episodes)
         }
+
+        val isMovie = anime.url.contains("/movie/")
+        val doc = if (fetchDetails || (fetchEpisodes && !isMovie)) {
+            withContext(Dispatchers.IO) {
+                client.newCall(GET("$baseUrl${anime.url}", headers)).execute().use { it.asJsoup() }
+            }
+        } else {
+            null
+        }
+
+        val updatedAnime = if (fetchDetails && doc != null) {
+            SAnime.create().apply {
+                url = anime.url
+                title = anime.title
+                thumbnail_url = anime.thumbnail_url
+
+                val infoSpans = doc.select("div.mb-4.flex.items-center.flex-wrap.gap-2.text-sm > span")
+                val rawDesc = doc.selectFirst("p.text-gray-300")?.text()
+                val scoreVal = infoSpans.firstOrNull { it.text().contains("IMDB", ignoreCase = true) }
+                    ?.text()?.substringAfter("IMDB:")?.trim()?.substringBefore("/")?.toDoubleOrNull()
+
+                val scorePosition = preferences.getString(PREF_SCORE_POSITION_KEY, "top") ?: "top"
+                description = buildDescription(rawDesc, scoreVal, scorePosition)
+
+                genre = infoSpans.map { it.text().trim() }
+                    .filter { text ->
+                        !text.contains("IMDB", ignoreCase = true) &&
+                            !text.contains("Season", ignoreCase = true) &&
+                            !text.contains("/") &&
+                            !text.matches(Regex("""\d+m|\d+h.*"""))
+                    }
+                    .joinToString(", ")
+
+                author = doc.selectFirst("span:contains(Director:) + span")?.text()
+                status = if (isMovie) SAnime.COMPLETED else SAnime.UNKNOWN
+            }
+        } else {
+            anime
+        }
+
+        val updatedEpisodes = if (fetchEpisodes) {
+            if (isMovie) {
+                listOf(
+                    SEpisode.create().apply {
+                        name = "Play Movie"
+                        url = anime.url
+                        episode_number = 1F
+                    },
+                )
+            } else {
+                parseTvEpisodeList(doc!!, anime)
+            }
+        } else {
+            episodes
+        }
+
+        return SAnimeUpdate(updatedAnime, updatedEpisodes)
+    }
+
+    private fun parseTvEpisodeList(doc: Document, anime: SAnime): List<SEpisode> {
+        val showThumbnails = preferences.getBoolean(PREF_SHOW_THUMBNAILS_KEY, true)
+        val epList = mutableListOf<SEpisode>()
+        val seasonPanels = doc.select("div.season-panel")
+        seasonPanels.forEach { panel ->
+            val seasonId = panel.attr("id").substringAfter("season-").toIntOrNull() ?: 1
+            val epItems = panel.select("div.episode-item")
+            epItems.forEach { epItem ->
+                val epNum = epItem.attr("data-episode").toIntOrNull() ?: 1
+                val epName = epItem.selectFirst("h4")?.text() ?: "Episode $epNum"
+                val epOverview = epItem.selectFirst("p.text-gray-400")?.text()
+                val epThumbnail = if (showThumbnails) epItem.selectFirst("img")?.attr("abs:src") else null
+                val epDate = epItem.select("div.text-\\[11px\\].text-gray-500 span").firstOrNull()?.text()
+                val showId = epItem.attr("data-tv-show-id")
+
+                epList.add(
+                    SEpisode.create().apply {
+                        name = "S$seasonId E$epNum - $epName"
+                        url = "${anime.url}?showId=$showId&season=$seasonId&episode=$epNum"
+                        episode_number = epNum.toFloat()
+                        summary = epOverview
+                        preview_url = epThumbnail
+                        if (!epDate.isNullOrBlank()) {
+                            date_upload = parseEpisodeDate(epDate)
+                        }
+                    },
+                )
+            }
+        }
+        return epList.reversed()
     }
 
     private fun formatScore(score: Double?): String? {
@@ -144,67 +203,20 @@ class Nowhdtime :
         }
     }
 
-    override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> {
-        val response = client.newCall(GET("$baseUrl${anime.url}")).execute()
-        val doc = response.asJsoup()
-        val isMovie = anime.url.contains("/movie/")
-        val showThumbnails = preferences.getBoolean(PREF_SHOW_THUMBNAILS_KEY, true)
-
-        if (isMovie) {
-            return listOf(
-                SEpisode.create().apply {
-                    name = "Play Movie"
-                    url = anime.url
-                    episode_number = 1F
-                },
-            )
-        } else {
-            val episodes = mutableListOf<SEpisode>()
-            val seasonPanels = doc.select("div.season-panel")
-            seasonPanels.forEach { panel ->
-                val seasonId = panel.attr("id").substringAfter("season-").toIntOrNull() ?: 1
-                val epItems = panel.select("div.episode-item")
-                epItems.forEach { epItem ->
-                    val epNum = epItem.attr("data-episode").toIntOrNull() ?: 1
-                    val epName = epItem.selectFirst("h4")?.text() ?: "Episode $epNum"
-                    val epOverview = epItem.selectFirst("p.text-gray-400")?.text()
-                    val epThumbnail = if (showThumbnails) epItem.selectFirst("img")?.attr("abs:src") else null
-                    val epDate = epItem.select("div.text-\\[11px\\].text-gray-500 span").firstOrNull()?.text()
-                    val showId = epItem.attr("data-tv-show-id")
-
-                    episodes.add(
-                        SEpisode.create().apply {
-                            name = "S$seasonId E$epNum - $epName"
-                            url = "${anime.url}?showId=$showId&season=$seasonId&episode=$epNum"
-                            episode_number = epNum.toFloat()
-                            summary = epOverview
-                            preview_url = epThumbnail
-                            if (!epDate.isNullOrBlank()) {
-                                date_upload = parseEpisodeDate(epDate)
-                            }
-                        },
-                    )
-                }
-            }
-            return episodes.reversed()
-        }
-    }
-
     private fun parseEpisodeDate(dateStr: String): Long = try {
         SimpleDateFormat("MMM dd, yyyy", Locale.ENGLISH).parse(dateStr.trim())?.time ?: 0L
     } catch (e: Exception) {
         0L
     }
 
-    override suspend fun getHosterList(episode: SEpisode): List<Hoster> {
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> = withContext(Dispatchers.IO) {
         val isMovie = episode.url.contains("/movie/")
         val hosters = mutableListOf<Hoster>()
 
         if (isMovie) {
-            val response = client.newCall(GET("$baseUrl${episode.url.substringBefore("?")}")).execute()
-            val html = response.body.string()
-            val playersJson = playersRegex.find(html)?.groupValues?.get(1) ?: return emptyList()
-            val players = jsonParser.decodeFromString<List<PlayerDto>>(playersJson)
+            val html = client.newCall(GET("$baseUrl${episode.url.substringBefore("?")}", headers)).execute().use { it.body.string() }
+            val playersJson = playersRegex.find(html)?.groupValues?.get(1) ?: return@withContext emptyList()
+            val players = playersJson.parseAs<List<PlayerDto>>()
             players.forEach { player ->
                 val pUrl = player.url ?: return@forEach
                 hosters.add(
@@ -221,10 +233,10 @@ class Nowhdtime :
             val season = params.substringAfter("season=").substringBefore("&").toIntOrNull() ?: 1
             val epNum = params.substringAfter("episode=").substringBefore("&").toIntOrNull() ?: 1
 
-            val response = client.newCall(GET("$baseUrl$animeUrl")).execute()
-            val body = response.body.string()
-            val csrfToken = csrfRegex.find(body)?.groupValues?.get(1) ?: return emptyList()
-            val cookies = response.headers("Set-Cookie")
+            val (body, cookies) = client.newCall(GET("$baseUrl$animeUrl", headers)).execute().use { response ->
+                response.body.string() to response.headers("Set-Cookie")
+            }
+            val csrfToken = csrfRegex.find(body)?.groupValues?.get(1) ?: return@withContext emptyList()
             val cookieHeader = cookies.joinToString("; ") { it.substringBefore(";") }
 
             val postBody = """{"tv_show_id":$showId,"season":$season,"episode":$epNum}""".toRequestBody("application/json".toMediaType())
@@ -237,8 +249,8 @@ class Nowhdtime :
                 .header("Referer", "$baseUrl$animeUrl")
                 .build()
 
-            val postResponse = client.newCall(postRequest).execute()
-            val responseData = jsonParser.decodeFromString<EpisodeDetailsResponse>(postResponse.body.string())
+            val responseBody = client.newCall(postRequest).execute().use { it.body.string() }
+            val responseData = responseBody.parseAs<EpisodeDetailsResponse>()
             responseData.players.forEach { player ->
                 val pUrl = player.url ?: return@forEach
                 hosters.add(
@@ -249,10 +261,10 @@ class Nowhdtime :
                 )
             }
         }
-        return hosters.distinctBy { it.hosterName }
+        hosters.distinctBy { it.hosterName }
     }
 
-    override suspend fun getVideoList(hoster: Hoster): List<Video> {
+    override suspend fun fetchVideoList(hoster: Hoster): List<Video> {
         val embedUrl = hoster.hosterUrl
         val serverName = hoster.hosterName
 
@@ -271,8 +283,7 @@ class Nowhdtime :
 
             "vidsrc" in embedUrl || "vidsrcme" in embedUrl -> {
                 try {
-                    val headers = Headers.Builder()
-                        .add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36")
+                    val headers = headersBuilder()
                         .add("Referer", "https://nowhdtime.com.bd/")
                         .build()
                     eu.kanade.tachiyomi.lib.vidsrcextractor.VidsrcExtractor(client, headers)
@@ -289,7 +300,7 @@ class Nowhdtime :
     private fun extractStreamingnow(embedUrl: String): List<Video> {
         val videos = mutableListOf<Video>()
         try {
-            val response = client.newCall(GET(embedUrl)).execute()
+            val response = client.newCall(GET(embedUrl, headers)).execute()
             val finalUrl = response.request.url.toString()
             val html = response.body.string()
 
@@ -319,7 +330,7 @@ class Nowhdtime :
                 val serverName = serverLi.text().trim()
 
                 val playvideoUrl = "https://streamingnow.mov/playvideo.php?video_id=$videoId&server_id=$serverId&token=$token"
-                val playvideoResponse = client.newCall(GET(playvideoUrl)).execute()
+                val playvideoResponse = client.newCall(GET(playvideoUrl, headers)).execute()
                 val playvideoHtml = playvideoResponse.body.string()
                 val playvideoDoc = org.jsoup.Jsoup.parse(playvideoHtml)
 
@@ -336,7 +347,7 @@ class Nowhdtime :
 
                     iframeSrc.isNotBlank() -> {
                         try {
-                            val iframeResponse = client.newCall(GET(iframeSrc)).execute()
+                            val iframeResponse = client.newCall(GET(iframeSrc, headers)).execute()
                             val iframeHtml = iframeResponse.body.string()
                             val m3u8Match = m3u8Regex.find(iframeHtml)?.groupValues?.get(1)
                             if (m3u8Match != null) {
@@ -360,7 +371,7 @@ class Nowhdtime :
 
     private fun extractNeodrive(embedUrl: String, serverName: String): List<Video> {
         return try {
-            val response = client.newCall(GET(embedUrl)).execute()
+            val response = client.newCall(GET(embedUrl, headers)).execute()
             val doc = response.asJsoup()
             val iframe = doc.selectFirst("iframe") ?: return emptyList()
             val iframeSrc = iframe.attr("src")
@@ -368,15 +379,11 @@ class Nowhdtime :
             val decoded1 = java.net.URLDecoder.decode(idEncoded, "UTF-8")
             val directUrl = java.net.URLDecoder.decode(decoded1, "UTF-8")
 
-            val videoHeaders = Headers.Builder()
-                .add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36")
-                .build()
-
             listOf(
                 Video(
                     videoUrl = directUrl,
                     videoTitle = "$serverName - Direct R2",
-                    headers = videoHeaders,
+                    headers = headers,
                     resolution = 1080,
                 ),
             )
@@ -412,8 +419,7 @@ class Nowhdtime :
                 val response = client.newCall(
                     GET(
                         url,
-                        Headers.Builder()
-                            .add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36")
+                        headersBuilder()
                             .add("Referer", "https://vidnest.fun/")
                             .build(),
                     ),
@@ -421,19 +427,18 @@ class Nowhdtime :
 
                 if (response.isSuccessful) {
                     val body = response.body.string()
-                    val responseJson = jsonParser.decodeFromString<EncryptedResponse>(body)
+                    val responseJson = body.parseAs<EncryptedResponse>()
                     val rawEncrypted = responseJson.data ?: return@runCatching
                     val decrypted = decodeCustomBase64(rawEncrypted, "RB0fpH8ZEyVLkv7c2i6MAJ5u3IKFDxlS1NTsnGaqmXYdUrtzjwObCgQP94hoeW+/=")
 
                     when (type) {
                         "movies5f" -> {
-                            val data = jsonParser.decodeFromString<CatflixResponse>(decrypted)
+                            val data = decrypted.parseAs<CatflixResponse>()
                             data.data?.downloads?.forEach { dl ->
                                 val streamUrl = dl.url ?: return@forEach
-                                val headers = Headers.Builder()
+                                val headers = headersBuilder()
                                     .add("Origin", "https://fmoviesunblocked.net")
                                     .add("Referer", "https://fmoviesunblocked.net/")
-                                    .add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
                                     .build()
                                 videos.add(
                                     Video(
@@ -446,11 +451,10 @@ class Nowhdtime :
                         }
 
                         "klikxxi" -> {
-                            val data = jsonParser.decodeFromString<OphimResponse>(decrypted)
+                            val data = decrypted.parseAs<OphimResponse>()
                             data.sources.forEach { src ->
                                 val streamUrl = src.url ?: return@forEach
-                                val headers = Headers.Builder()
-                                    .add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36")
+                                val headers = headersBuilder()
                                     .add("Referer", "https://vidnest.fun/")
                                     .build()
                                 videos.add(
@@ -464,11 +468,10 @@ class Nowhdtime :
                         }
 
                         "vidlink" -> {
-                            val data = jsonParser.decodeFromString<HexaResponse>(decrypted)
+                            val data = decrypted.parseAs<HexaResponse>()
                             data.data?.stream?.qualities?.forEach { (res, item) ->
                                 val streamUrl = item.url ?: return@forEach
-                                val headers = Headers.Builder()
-                                    .add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36")
+                                val headers = headersBuilder()
                                     .add("Referer", "https://vidnest.fun/")
                                     .build()
                                 videos.add(
@@ -526,13 +529,6 @@ class Nowhdtime :
     }
 
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
-        screen.addBaseUrlPreference(
-            preferences = preferences,
-            defaultUrl = PREF_DOMAIN_DEFAULT,
-            title = "Base URL",
-            key = PREF_DOMAIN_KEY,
-        )
-
         screen.addListPreference(
             key = PREF_QUALITY_KEY,
             default = "1080p",
@@ -610,8 +606,6 @@ class Nowhdtime :
     )
 
     companion object {
-        private const val PREF_DOMAIN_KEY = "pref_domain"
-        private const val PREF_DOMAIN_DEFAULT = "https://nowhdtime.com.bd"
         private const val PREF_QUALITY_KEY = "pref_quality"
         private const val PREF_SCORE_POSITION_KEY = "pref_score_position"
         private const val PREF_SHOW_THUMBNAILS_KEY = "pref_show_thumbnails"

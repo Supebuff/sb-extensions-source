@@ -1,44 +1,66 @@
 package eu.kanade.tachiyomi.animeextension.en.av1encodes
 
 import android.net.Uri
-import android.util.Log
+import android.os.SystemClock
 import androidx.preference.PreferenceScreen
+import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilter
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
 import eu.kanade.tachiyomi.animesource.model.Hoster
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
-import eu.kanade.tachiyomi.animesource.model.Track
 import eu.kanade.tachiyomi.animesource.model.Video
+import eu.kanade.tachiyomi.lib.cloudflareinterceptor.CloudflareInterceptor
 import eu.kanade.tachiyomi.lib.episodemetadatafetcher.EpisodeMetadataFetcher
 import eu.kanade.tachiyomi.network.GET
+import eu.kanade.tachiyomi.network.POST
 import eu.kanade.tachiyomi.network.await
 import eu.kanade.tachiyomi.network.awaitSuccess
-import extensions.utils.Source
+import extensions.utils.UrlUtils
+import keiyoushi.annotation.Source
+import keiyoushi.source.AniSource
+import keiyoushi.source.model.SAnimeUpdate
 import keiyoushi.utils.bodyString
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parallelCatchingFlatMapBlocking
 import keiyoushi.utils.parallelMapNotNullBlocking
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.useAsJsoup
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import okhttp3.CacheControl
 import okhttp3.Dispatcher
+import okhttp3.FormBody
 import okhttp3.Headers
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
+import uy.kohesive.injekt.injectLazy
+import java.io.IOException
 import java.net.URLEncoder
 import java.util.Locale
 
-class AV1Encodes : Source() {
+@Source
+abstract class AV1Encodes :
+    AniSource(),
+    ConfigurableAnimeSource {
 
-    override val name = "AV1Encodes"
-    override val lang = "en"
     override val supportsLatest = true
+
+    private val preferences by getPreferencesLazy()
+    private val json: Json by injectLazy()
 
     override val baseUrl: String
         get() {
@@ -53,14 +75,12 @@ class AV1Encodes : Source() {
     private val prefQuality: String
         get() = preferences.getString(PREF_QUALITY_KEY, PREF_QUALITY_DEFAULT) ?: PREF_QUALITY_DEFAULT
 
-    override val client: OkHttpClient = network.cloudflareClient.newBuilder()
-        .dispatcher(Dispatcher().apply { maxRequestsPerHost = 10 })
-        .build()
+    override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder = dispatcher(Dispatcher().apply { maxRequestsPerHost = 10 })
+        .addInterceptor(CloudflareInterceptor(network.client))
 
     private val metadataFetcher by lazy { EpisodeMetadataFetcher(network.client, json) }
 
     override fun headersBuilder(): Headers.Builder = super.headersBuilder()
-        .set("User-Agent", DESKTOP_UA)
         .set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7")
         .set("Accept-Language", "en-US,en;q=0.9")
         .set("Sec-Ch-Ua", "\"Chromium\";v=\"124\", \"Google Chrome\";v=\"124\"")
@@ -73,8 +93,7 @@ class AV1Encodes : Source() {
         .set("Upgrade-Insecure-Requests", "1")
         .set("Referer", "$baseUrl/")
 
-    private fun getVideoHeaders(): Headers = Headers.Builder()
-        .set("User-Agent", DESKTOP_UA)
+    private fun getVideoHeaders(): Headers = super.headersBuilder()
         .set("Referer", "$baseUrl/")
         .build()
 
@@ -89,13 +108,11 @@ class AV1Encodes : Source() {
     // POPULAR
     // ══════════════════════════════════════════════════════════════════════════
 
-    override fun popularAnimeRequest(page: Int): Request = if (page == 1) {
-        GET(baseUrl, headers)
-    } else {
-        GET("$baseUrl/anime?page=$page", headers)
+    override suspend fun getPopularAnime(page: Int): AnimesPage = withContext(Dispatchers.IO) {
+        client.newCall(GET("$baseUrl/anime?page=$page", headers)).execute().use(::parsePopularAnime)
     }
 
-    override fun popularAnimeParse(response: Response): AnimesPage {
+    private fun parsePopularAnime(response: Response): AnimesPage {
         val doc = response.useAsJsoup()
         val path = response.request.url.encodedPath
         return if (path == "/" || path.isBlank()) {
@@ -239,34 +256,19 @@ class AV1Encodes : Source() {
     // LATEST
     // ══════════════════════════════════════════════════════════════════════════
 
-    override fun latestUpdatesRequest(page: Int): Request = GET(baseUrl, headers)
-
-    override fun latestUpdatesParse(response: Response): AnimesPage {
-        val doc = response.useAsJsoup()
-        val animes = doc.select("article.anime-card").mapNotNull { card ->
-            val a = card.selectFirst("h4 > a, .card-body a") ?: return@mapNotNull null
-            val href = a.attr("href").let {
-                if (it.startsWith("http")) it.removePrefix(baseUrl) else it
-            }
-            if (!href.startsWith("/anime/") || href == "/anime/") return@mapNotNull null
-            SAnime.create().apply {
-                setUrlWithoutDomain(href)
-                title = a.text().trim()
-                thumbnail_url = card.selectFirst("div.poster-wrap > img, img")?.let { img: Element ->
-                    img.attr("abs:data-src").ifBlank { null }
-                        ?: img.attr("abs:data-lazy-src").ifBlank { null }
-                        ?: img.attr("abs:src").ifBlank { null }
-                }
-            }
-        }.distinctBy { it.url }
-        return AnimesPage(animes, false)
+    override suspend fun getLatestUpdates(page: Int): AnimesPage = withContext(Dispatchers.IO) {
+        client.newCall(GET("$baseUrl/airing/sub", headers)).execute().use { parseCardList(it.useAsJsoup()) }
     }
 
     // ══════════════════════════════════════════════════════════════════════════
     // SEARCH
     // ══════════════════════════════════════════════════════════════════════════
 
-    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
+    override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage = withContext(Dispatchers.IO) {
+        client.newCall(buildSearchAnimeRequest(page, query, filters)).execute().use(::parseSearchAnime)
+    }
+
+    private fun buildSearchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
         if (query.isNotBlank()) {
             val url = "$baseUrl/search".toHttpUrl().newBuilder()
                 .addQueryParameter("q", query)
@@ -277,37 +279,40 @@ class AV1Encodes : Source() {
 
         var sortValue = ""
         var typeValue = ""
-        var genreValue = ""
+        val selectedGenres = mutableListOf<String>()
+        var yearFrom = ""
+        var yearTo = ""
         filters.forEach { filter ->
             when (filter) {
                 is SortFilter -> sortValue = SORT_VALUES.getOrElse(filter.state) { "" }
                 is TypeFilter -> typeValue = TYPE_VALUES.getOrElse(filter.state) { "" }
-                is GenreFilter -> genreValue = GENRE_VALUES.getOrElse(filter.state) { "" }
+                is GenreFilter -> filter.state.filter { it.state }.forEach { selectedGenres.add(it.value) }
+                is YearFromFilter -> yearFrom = filter.state.trim().filter(Char::isDigit).take(4)
+                is YearToFilter -> yearTo = filter.state.trim().filter(Char::isDigit).take(4)
                 else -> {}
             }
         }
 
-        Log.d(TAG, "searchAnimeRequest: sort=$sortValue type=$typeValue genre=$genreValue")
+        if (typeValue.isNotBlank()) {
+            return GET("$baseUrl/airing/$typeValue", headers)
+        }
 
-        // Genre takes priority — uses path-based route
-        // With this:
         val url = "$baseUrl/anime".toHttpUrl().newBuilder()
             .addQueryParameter("page", page.toString())
-        if (genreValue.isNotBlank()) {
-            Log.d(TAG, "searchAnimeRequest: routing to /anime?genres=$genreValue&page=$page")
-            url.addQueryParameter("genres", genreValue)
+        if (selectedGenres.isNotEmpty()) {
+            url.addQueryParameter("genres", selectedGenres.joinToString(","))
         }
         if (sortValue.isNotBlank()) url.addQueryParameter("sort", sortValue)
-        if (typeValue.isNotBlank()) url.addQueryParameter("type", typeValue)
+        if (yearFrom.length == 4) url.addQueryParameter("year_from", yearFrom)
+        if (yearTo.length == 4) url.addQueryParameter("year_to", yearTo)
         return GET(url.build().toString(), headers)
     }
 
-    override fun searchAnimeParse(response: Response): AnimesPage {
+    private fun parseSearchAnime(response: Response): AnimesPage {
         val doc = response.useAsJsoup()
         val url = response.request.url
         val path = url.encodedPath
         val hasQueryParams = url.querySize > 0
-        Log.d(TAG, "searchAnimeParse: path=$path fullUrl=$url hasQueryParams=$hasQueryParams")
         return when {
             // Search page uses card layout
             path == "/search" -> parseCardList(doc)
@@ -328,22 +333,24 @@ class AV1Encodes : Source() {
 
     private fun parseCardList(doc: Document): AnimesPage {
         // Try article cards first (same structure as latestUpdatesParse)
-        var animes = doc.select("article.anime-card, article[class*='card'], article[class*='anime'], div.anime-item, .anime-item")
+        var animes = doc.select(
+            "a.search-card, div.episodes-card, article.anime-card, article[class*='card'], article[class*='anime'], div.anime-item, .anime-item",
+        )
             .mapNotNull { card ->
                 val a = if (card.tagName() == "a") {
                     card
                 } else {
-                    card.selectFirst("h3 > a, h4 > a, .card-body a, a.anime-link, a[href*='/anime/']")
+                    card.selectFirst("h3 > a.airing-title-link, h3 > a, h4 > a, .card-body a, a.anime-link, a[href*='/anime/']")
                         ?: return@mapNotNull null
                 }
                 val href = a.attr("href").let {
                     if (it.startsWith("http")) it.removePrefix(baseUrl) else it
                 }
                 if (!href.startsWith("/anime/") || href == "/anime/") return@mapNotNull null
-                val img = card.selectFirst("div.poster-wrap > img, img")
+                val img = card.selectFirst("img.search-card-image, a.airing-thumb > img, div.poster-wrap > img, img")
                 SAnime.create().apply {
                     setUrlWithoutDomain(href)
-                    title = (card.selectFirst("h3, h4")?.text() ?: a.text()).trim()
+                    title = (card.selectFirst("h3.search-card-title, h3, h4")?.text() ?: a.text()).trim()
                     thumbnail_url = img?.let { it: Element ->
                         it.attr("abs:data-src").ifBlank { null }
                             ?: it.attr("abs:data-lazy-src").ifBlank { null }
@@ -380,9 +387,8 @@ class AV1Encodes : Source() {
             }.distinctBy { it.url }
         }
 
-        Log.d(TAG, "parseCardList: found ${animes.size} animes")
         val hasNextPage = doc.selectFirst(
-            ".pagination a[rel=next], .pagination .next:not(.disabled), " +
+            "nav.browse-pager a[rel=next], .pagination a[rel=next], .pagination .next:not(.disabled), " +
                 "nav.pagination a:contains(Next), [aria-label=Next page]",
         ) != null
         return AnimesPage(animes, hasNextPage)
@@ -393,23 +399,47 @@ class AV1Encodes : Source() {
     // ══════════════════════════════════════════════════════════════════════════
 
     private fun parseAnimeListPage(doc: Document): AnimesPage {
-        val animes = doc.select("li.anime-index-item > a, li > a[href*='/anime/']").mapNotNull { a ->
+        val browseItems = doc.select("li.browse-item").mapNotNull { item ->
+            val a = item.selectFirst("a.browse-preview-inner[href*='/anime/'], a[href*='/anime/']")
+                ?: return@mapNotNull null
             val href = a.attr("href").let {
                 if (it.startsWith("http")) it.removePrefix(baseUrl) else it
             }
             if (!href.startsWith("/anime/") || href == "/anime/" || href == "/anime/list") return@mapNotNull null
-            val titleText = a.text().trim().ifBlank { return@mapNotNull null }
+            val titleText = (
+                item.selectFirst(".browse-preview-title, .browse-row-title")?.text()
+                    ?: a.text()
+                ).trim().ifBlank { return@mapNotNull null }
+            val imgUrl = extractImgUrl(item.selectFirst(".browse-preview-media img, img"))
             SAnime.create().apply {
                 setUrlWithoutDomain(href)
                 title = titleText
+                thumbnail_url = imgUrl
             }
-        }.distinctBy { it.url }
+        }
+
+        val animes = (
+            browseItems.ifEmpty {
+                doc.select("li.anime-index-item > a, li > a[href*='/anime/']").mapNotNull { a ->
+                    val href = a.attr("href").let {
+                        if (it.startsWith("http")) it.removePrefix(baseUrl) else it
+                    }
+                    if (!href.startsWith("/anime/") || href == "/anime/" || href == "/anime/list") return@mapNotNull null
+                    val titleText = a.text().trim().ifBlank { return@mapNotNull null }
+                    SAnime.create().apply {
+                        setUrlWithoutDomain(href)
+                        title = titleText
+                    }
+                }
+            }
+            ).distinctBy { it.url }
 
         val hasNextPage = doc.selectFirst(
-            "a.next-page, a[rel=next], .pagination .next, a:contains(Next)",
+            "nav.browse-pager a[rel=next], a.next-page, a[rel=next], .pagination .next, a:contains(Next)",
         ) != null
 
-        return AnimesPage(animes.fetchMissingCovers(), hasNextPage)
+        val resolved = if (animes.any { it.thumbnail_url == null }) animes.fetchMissingCovers() else animes
+        return AnimesPage(resolved, hasNextPage)
     }
 
     // ══════════════════════════════════════════════════════════════════════════
@@ -436,86 +466,174 @@ class AV1Encodes : Source() {
     // ══════════════════════════════════════════════════════════════════════════
     // ANIME DETAIL
     // ══════════════════════════════════════════════════════════════════════════
+    // ANIME DETAILS & EPISODES
+    // ══════════════════════════════════════════════════════════════════════════
 
-    override fun animeDetailsRequest(anime: SAnime): Request = GET(baseUrl + anime.url, headers)
-
-    override fun animeDetailsParse(response: Response): SAnime {
-        val doc = response.useAsJsoup()
-        return SAnime.create().apply {
-            title = doc.selectFirst(
-                ".anime-hero h1, h1.anime-title, [class*='anime-hero'] h1, [class*='detail'] h1, main h1, h1",
-            )?.text()?.trim() ?: ""
-
-            val img = doc.selectFirst(
-                "img.anime-poster, img.poster, .anime-hero img, [class*='poster'] img, [class*='hero'] img, main img",
-            )
-            thumbnail_url = img?.attr("abs:data-src")?.ifBlank { img.attr("abs:src") }
-                ?: doc.selectFirst("meta[property=og:image]")?.attr("content")
-                ?: extractBg(
-                    doc.selectFirst(
-                        ".anime-poster, .poster, .anime-hero, [class*='poster'], [class*='hero']",
-                    ) ?: doc,
-                )
-
-            description = doc.selectFirst(
-                ".anime-synopsis, .synopsis, .description, [class*='synopsis'], [class*='description'], [class*='overview'], .desc",
-            )?.text()?.trim()
-            genre = doc.select(
-                ".genre-tag, .tag, a[href*='/genre/'], a[href*='/tag/'], [class*='genre'] a",
-            ).joinToString { it.text().trim() }.ifBlank { null }
-            author = doc.selectFirst(".studio, .studio-name, [class*='studio']")?.text()?.trim()
-            status = if (doc.selectFirst("[class*='airing'], .status-airing, .airing-badge") != null) {
-                SAnime.ONGOING
-            } else {
-                SAnime.COMPLETED
-            }
-            initialized = true
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate = withContext(Dispatchers.IO) {
+        if (!fetchDetails && !fetchEpisodes) {
+            return@withContext SAnimeUpdate(anime, episodes)
         }
+
+        val (html, urlPath) = client.newCall(GET(baseUrl + anime.url, headers)).execute().use { response ->
+            response.bodyString() to response.request.url.encodedPath
+        }
+        val doc = Jsoup.parse(html, "$baseUrl$urlPath")
+
+        val updatedAnime = if (fetchDetails) {
+            val details = parseAnimeDetails(doc)
+            runCatching {
+                val meta = metadataFetcher.fetchAnimeMetadata(details.title)
+                if (meta != null) {
+                    val allAltTitles = meta.altTitles.toTypedArray()
+                    val altTitlesBlock = if (allAltTitles.isNotEmpty()) {
+                        EpisodeMetadataFetcher.formatAlternativeTitles(details.title, *allAltTitles)
+                    } else {
+                        null
+                    }
+
+                    val linksBlock = EpisodeMetadataFetcher.formatDatabaseLinks(
+                        malId = meta.malId,
+                        anilistId = meta.anilistId,
+                        imdbId = meta.imdbId,
+                        tmdbId = meta.tmdbId,
+                        tvdbId = meta.tvdbId,
+                        anidbId = meta.anidbId,
+                    )
+
+                    val synopsis = meta.synopsis?.takeIf { it.isNotBlank() } ?: details.description
+                    val bannerUrl = meta.bannerUrl
+
+                    details.description = EpisodeMetadataFetcher.buildStructuredDescription(
+                        synopsis = synopsis,
+                        bannerUrl = bannerUrl,
+                        altTitlesBlock = altTitlesBlock,
+                        detailsBlock = null,
+                        linksBlock = linksBlock,
+                    )
+
+                    if (details.thumbnail_url.isNullOrBlank() && !bannerUrl.isNullOrBlank()) {
+                        details.thumbnail_url = bannerUrl
+                    }
+                }
+            }
+            details.initialized = true
+            details
+        } else {
+            anime
+        }
+
+        val updatedEpisodes = if (fetchEpisodes) {
+            val parsedEpisodes = parseEpisodeList(doc, urlPath)
+            if (parsedEpisodes.isEmpty()) {
+                parsedEpisodes
+            } else {
+                val animeTitle = updatedAnime.title.ifBlank { anime.title }
+                val animeThumb = updatedAnime.thumbnail_url ?: anime.thumbnail_url
+                runCatching {
+                    val seasonRegex = Regex("""^S(\d+)\s*E(\d+)""")
+                    val seasons = parsedEpisodes.mapNotNull { ep ->
+                        seasonRegex.find(ep.name)?.groupValues?.get(1)?.toIntOrNull()
+                    }.distinct()
+
+                    val cleanAnimeTitle = sanitizeAnimeTitle(animeTitle)
+                    val seasonMetadataMaps = mutableMapOf<Int, Map<Int, EpisodeMetadataFetcher.EpisodeMetadata>>()
+
+                    for (s in seasons) {
+                        val metaMap = if (s == 1) {
+                            metadataFetcher.fetch(
+                                malId = "",
+                                animeTitle = cleanAnimeTitle,
+                                fallbackThumbnailUrl = animeThumb,
+                            ).ifEmpty {
+                                metadataFetcher.fetchMedia(cleanAnimeTitle, season = 1, isTv = true)
+                            }
+                        } else {
+                            metadataFetcher.fetch(
+                                malId = "",
+                                animeTitle = "$cleanAnimeTitle Season $s",
+                                fallbackThumbnailUrl = animeThumb,
+                            ).ifEmpty {
+                                metadataFetcher.fetch(
+                                    malId = "",
+                                    animeTitle = "$cleanAnimeTitle $s",
+                                    fallbackThumbnailUrl = animeThumb,
+                                )
+                            }.ifEmpty {
+                                metadataFetcher.fetchMedia(cleanAnimeTitle, season = s, isTv = true)
+                            }
+                        }
+                        if (metaMap.isNotEmpty()) {
+                            seasonMetadataMaps[s] = metaMap
+                        }
+                    }
+
+                    parsedEpisodes.map { episode ->
+                        val match = seasonRegex.find(episode.name)
+                        val sNum = match?.groupValues?.get(1)?.toIntOrNull() ?: 1
+                        val epNum = match?.groupValues?.get(2)?.toIntOrNull() ?: episode.episode_number.toInt()
+
+                        val meta = seasonMetadataMaps[sNum]?.get(epNum)
+                        if (meta != null) {
+                            if (!meta.thumbnailUrl.isNullOrBlank()) {
+                                episode.preview_url = meta.thumbnailUrl
+                            }
+                            if (!meta.description.isNullOrBlank()) {
+                                episode.summary = meta.description
+                            }
+                            if (!meta.title.isNullOrBlank()) {
+                                val audioTag = episode.scanlator ?: subdubRegex.find(episode.name)?.groupValues?.get(1)
+                                episode.name = formatEpisodeName(sNum, epNum, meta.title, audioTag)
+                            }
+                        }
+                        episode
+                    }
+                }.getOrDefault(parsedEpisodes)
+            }
+        } else {
+            episodes
+        }
+
+        SAnimeUpdate(updatedAnime, updatedEpisodes)
     }
 
-    override suspend fun getAnimeDetails(anime: SAnime): SAnime {
-        val details = super.getAnimeDetails(anime)
-        runCatching {
-            val meta = metadataFetcher.fetchAnimeMetadata(details.title)
-            if (meta != null) {
-                val allAltTitles = meta.altTitles.toTypedArray()
-                val altTitlesBlock = if (allAltTitles.isNotEmpty()) {
-                    EpisodeMetadataFetcher.formatAlternativeTitles(details.title, *allAltTitles)
-                } else {
-                    null
-                }
+    private fun parseAnimeDetails(doc: Document): SAnime = SAnime.create().apply {
+        title = doc.selectFirst(
+            ".anime-hero h1, h1.anime-title, [class*='anime-hero'] h1, [class*='detail'] h1, main h1, h1",
+        )?.text()?.trim() ?: ""
 
-                val linksBlock = EpisodeMetadataFetcher.formatDatabaseLinks(
-                    malId = meta.malId,
-                    anilistId = meta.anilistId,
-                    imdbId = meta.imdbId,
-                    tmdbId = meta.tmdbId,
-                    tvdbId = meta.tvdbId,
-                    anidbId = meta.anidbId,
-                )
+        val img = doc.selectFirst(
+            "img.anime-poster, img.poster, .anime-hero img, [class*='poster'] img, [class*='hero'] img, main img",
+        )
+        thumbnail_url = img?.attr("abs:data-src")?.ifBlank { img.attr("abs:src") }
+            ?: doc.selectFirst("meta[property=og:image]")?.attr("content")
+            ?: extractBg(
+                doc.selectFirst(
+                    ".anime-poster, .poster, .anime-hero, [class*='poster'], [class*='hero']",
+                ) ?: doc,
+            )
 
-                val synopsis = meta.synopsis?.takeIf { it.isNotBlank() } ?: details.description
-                val bannerUrl = meta.bannerUrl
-
-                details.description = EpisodeMetadataFetcher.buildStructuredDescription(
-                    synopsis = synopsis,
-                    bannerUrl = bannerUrl,
-                    altTitlesBlock = altTitlesBlock,
-                    detailsBlock = null,
-                    linksBlock = linksBlock,
-                )
-
-                if (details.thumbnail_url.isNullOrBlank() && !bannerUrl.isNullOrBlank()) {
-                    details.thumbnail_url = bannerUrl
-                }
-            }
+        description = doc.selectFirst(
+            ".anime-synopsis, .synopsis, .description, [class*='synopsis'], [class*='description'], [class*='overview'], .desc",
+        )?.text()?.trim()
+        genre = doc.select(
+            ".genre-tag, .tag, a[href*='/genre/'], a[href*='/tag/'], [class*='genre'] a",
+        ).joinToString { it.text().trim() }.ifBlank { null }
+        author = doc.selectFirst(".studio, .studio-name, [class*='studio']")?.text()?.trim()
+        status = if (doc.selectFirst("[class*='airing'], .status-airing, .airing-badge") != null) {
+            SAnime.ONGOING
+        } else {
+            SAnime.COMPLETED
         }
-        details.initialized = true
-        return details
+        initialized = true
     }
 
     // ══════════════════════════════════════════════════════════════════════════
-    // EPISODE LIST
+    // EPISODE LIST HELPERS
     // ══════════════════════════════════════════════════════════════════════════
 
     private class ParsedEp(
@@ -526,20 +644,14 @@ class AV1Encodes : Source() {
         val audio: String?,
     )
 
-    override fun episodeListRequest(anime: SAnime): Request = GET(baseUrl + anime.url, headers)
-
-    override fun episodeListParse(response: Response): List<SEpisode> {
-        val doc = Jsoup.parse(response.bodyString())
-        val urlPath = response.request.url.encodedPath
+    private fun parseEpisodeList(doc: Document, urlPath: String): List<SEpisode> {
         val slug = urlPath.split("/").last { it.isNotBlank() }
-        Log.d(TAG, "episodeListParse: slug=$slug quality=$prefQuality")
 
         val seasons = doc.select(".season-tab[data-season], .season-option[data-season], [data-season]")
             .map { it.attr("data-season") }
             .filter { it.isNotBlank() }
             .distinct()
             .ifEmpty { listOf("1") }
-        Log.d(TAG, "episodeListParse: seasons=$seasons")
 
         val episodeNumberRegex = Regex("""E(\d+)""", RegexOption.IGNORE_CASE)
         val qualityList = listOf(prefQuality) + QUALITY_VALUES.filter { it != prefQuality }
@@ -549,26 +661,22 @@ class AV1Encodes : Source() {
             for (quality in qualityList) {
                 val encodedRes = URLEncoder.encode(quality, "UTF-8").replace("+", "%20")
                 val epPageUrl = "$baseUrl/episodes/$slug/$season/$encodedRes"
-                Log.d(TAG, "episodeListParse: fetching episodes page → $epPageUrl")
 
                 val epHtml = try {
                     client.newCall(
                         GET(epPageUrl, headers.newBuilder().set("Referer", "$baseUrl/anime/$slug").build()),
                     ).awaitSuccess().bodyString()
-                } catch (e: Exception) {
-                    Log.w(TAG, "episodeListParse: failed for $epPageUrl: ${e.message}")
+                } catch (_: Exception) {
                     continue
                 }
 
                 if (epHtml.contains("Access Blocked")) {
-                    Log.w(TAG, "episodeListParse: access blocked for $epPageUrl")
                     continue
                 }
 
                 if (epHtml.trim().startsWith("[")) {
                     val items = runCatching { epHtml.parseAs<List<EpisodeItem>>() }.getOrNull()
                     if (!items.isNullOrEmpty()) {
-                        Log.d(TAG, "episodeListParse: JSON array found ${items.size} episodes")
                         return@parallelCatchingFlatMapBlocking items.map { item ->
                             val fn = Uri.decode(item.href.substringBefore("?").substringAfterLast("/"))
                             val epNum = if (item.num > 0) item.num else parseEpisodeNumberOnly(fn).toInt()
@@ -581,7 +689,6 @@ class AV1Encodes : Source() {
 
                 val epDoc = Jsoup.parse(epHtml)
                 val downloadLinks = epDoc.select("a[href*='/download/']")
-                Log.d(TAG, "episodeListParse: found ${downloadLinks.size} download links for season $season (quality $quality)")
 
                 if (downloadLinks.isNotEmpty()) {
                     return@parallelCatchingFlatMapBlocking downloadLinks.mapIndexed { idx, link ->
@@ -602,7 +709,6 @@ class AV1Encodes : Source() {
 
                 val filenames = extractFilenames(epHtml)
                 if (filenames.isNotEmpty()) {
-                    Log.d(TAG, "episodeListParse: regex found ${filenames.size} filenames")
                     return@parallelCatchingFlatMapBlocking filenames.mapIndexed { idx, filename ->
                         val encodedFilename = URLEncoder.encode(filename, "UTF-8").replace("+", "%20")
                         val epNum = extractEpisodeNumber(filename, filename, idx + 1)
@@ -617,15 +723,13 @@ class AV1Encodes : Source() {
 
         if (allParsed.isEmpty()) return emptyList()
 
-        val distinctParsed = allParsed.distinctBy { it.href }
+        val distinctParsed = allParsed.distinctBy { it.seasonNum to it.epNum }
             .sortedWith(compareBy({ it.seasonNum }, { it.epNum }))
 
-        val isSingleSeason = distinctParsed.map { it.seasonNum }.distinct().size <= 1
-
-        val episodes = distinctParsed.mapIndexed { index, p ->
-            val num = if (isSingleSeason) p.epNum.toFloat() else (index + 1).toFloat()
+        val episodes = distinctParsed.map { p ->
+            val num = ((p.seasonNum - 1) * 100 + p.epNum).toFloat()
             SEpisode.create().apply {
-                setUrlWithoutDomain(p.href)
+                url = "$urlPath#season=${p.seasonNum}&ep=${p.epNum}"
                 name = formatEpisodeName(p.seasonNum, p.epNum, p.title, p.audio)
                 episode_number = num
                 if (!p.audio.isNullOrBlank()) scanlator = p.audio
@@ -635,77 +739,11 @@ class AV1Encodes : Source() {
         return episodes.reversed()
     }
 
-    override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> {
-        val episodes = super.getEpisodeList(anime)
-        if (episodes.isEmpty()) return episodes
-
-        return runCatching {
-            val seasonRegex = Regex("""^S(\d+)\s*E(\d+)""")
-            val seasons = episodes.mapNotNull { ep ->
-                seasonRegex.find(ep.name)?.groupValues?.get(1)?.toIntOrNull()
-            }.distinct()
-
-            val cleanAnimeTitle = sanitizeAnimeTitle(anime.title)
-
-            val seasonMetadataMaps = mutableMapOf<Int, Map<Int, EpisodeMetadataFetcher.EpisodeMetadata>>()
-
-            for (s in seasons) {
-                val metaMap = if (s == 1) {
-                    metadataFetcher.fetch(
-                        malId = "",
-                        animeTitle = cleanAnimeTitle,
-                        fallbackThumbnailUrl = anime.thumbnail_url,
-                    ).ifEmpty {
-                        metadataFetcher.fetchMedia(cleanAnimeTitle, season = 1, isTv = true)
-                    }
-                } else {
-                    metadataFetcher.fetch(
-                        malId = "",
-                        animeTitle = "$cleanAnimeTitle Season $s",
-                        fallbackThumbnailUrl = anime.thumbnail_url,
-                    ).ifEmpty {
-                        metadataFetcher.fetch(
-                            malId = "",
-                            animeTitle = "$cleanAnimeTitle $s",
-                            fallbackThumbnailUrl = anime.thumbnail_url,
-                        )
-                    }.ifEmpty {
-                        metadataFetcher.fetchMedia(cleanAnimeTitle, season = s, isTv = true)
-                    }
-                }
-                if (metaMap.isNotEmpty()) {
-                    seasonMetadataMaps[s] = metaMap
-                }
-            }
-
-            episodes.map { episode ->
-                val match = seasonRegex.find(episode.name)
-                val sNum = match?.groupValues?.get(1)?.toIntOrNull() ?: 1
-                val epNum = match?.groupValues?.get(2)?.toIntOrNull() ?: episode.episode_number.toInt()
-
-                val meta = seasonMetadataMaps[sNum]?.get(epNum)
-                if (meta != null) {
-                    if (!meta.thumbnailUrl.isNullOrBlank()) {
-                        episode.preview_url = meta.thumbnailUrl
-                    }
-                    if (!meta.description.isNullOrBlank()) {
-                        episode.summary = meta.description
-                    }
-                    if (!meta.title.isNullOrBlank()) {
-                        val audioTag = episode.scanlator ?: subdubRegex.find(episode.name)?.groupValues?.get(1)
-                        episode.name = formatEpisodeName(sNum, epNum, meta.title, audioTag)
-                    }
-                }
-                episode
-            }
-        }.getOrDefault(episodes)
-    }
-
     // ══════════════════════════════════════════════════════════════════════════
     // HOSTER & VIDEO LIST
     // ══════════════════════════════════════════════════════════════════════════
 
-    override suspend fun getHosterList(episode: SEpisode): List<Hoster> {
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> {
         val hosters = mutableListOf<Hoster>()
         hosters.add(Hoster(hosterName = "Stream", hosterUrl = "${episode.url}#server=Stream"))
         hosters.add(Hoster(hosterName = "Direct DL", hosterUrl = "${episode.url}#server=Direct DL"))
@@ -717,189 +755,366 @@ class AV1Encodes : Source() {
         return hosters.sortedByDescending { it.hosterName.equals(prefLinkType, ignoreCase = true) }
     }
 
-    override suspend fun getVideoList(hoster: Hoster): List<Video> {
+    override suspend fun fetchVideoList(hoster: Hoster): List<Video> {
         val serverName = hoster.hosterName
         val episodeUrl = hoster.hosterUrl.substringBefore("#server=")
         val allVideos = extractAllVideos(episodeUrl)
         val filtered = allVideos.filter { it.videoTitle.contains(serverName, ignoreCase = true) }
-        return if (filtered.isNotEmpty()) filtered else allVideos
+        return (if (filtered.isNotEmpty()) filtered else allVideos).sortVideos()
     }
 
-    override suspend fun getVideoList(episode: SEpisode): List<Video> = extractAllVideos(episode.url).sortVideos()
+    private val playbackMutex = Mutex()
+    private var cachedPlayback: Triple<String, Long, List<Video>>? = null
 
-    private suspend fun extractAllVideos(episodeUrl: String): List<Video> {
-        Log.d(TAG, "extractAllVideos: episodeUrl=$episodeUrl")
-
-        val cleanEpisodeUrl = sanitizeCdnDomain(episodeUrl)
-        val downloadPageUrl = if (cleanEpisodeUrl.startsWith("http")) {
-            cleanEpisodeUrl
-        } else {
-            "$baseUrl/${cleanEpisodeUrl.removePrefix("/")}"
-        }
-        val encodedDownloadPageUrl = downloadPageUrl.replace(" ", "%20")
-        val slug = Regex("""/download/([a-zA-Z0-9_\-]+)/""").find(episodeUrl)?.groupValues?.get(1)
-        val referer = if (!slug.isNullOrBlank()) "$baseUrl/anime/$slug" else "$baseUrl/"
-
-        val resp = try {
-            client.newCall(
-                GET(encodedDownloadPageUrl, headers.newBuilder().set("Referer", referer).build()),
-            ).awaitSuccess()
-        } catch (e: Exception) {
-            Log.e(TAG, "extractAllVideos: initial download page failed for $encodedDownloadPageUrl — ${e.message}")
-            return emptyList()
+    private suspend fun extractAllVideos(episodeUrl: String): List<Video> = playbackMutex.withLock {
+        val cacheKey = "$baseUrl|$prefQuality|${preferences.getBoolean(PREF_SHOW_TORRENT_KEY, PREF_SHOW_TORRENT_DEFAULT)}|$episodeUrl"
+        val cached = cachedPlayback
+        if (cached != null && cached.first == cacheKey && SystemClock.elapsedRealtime() - cached.second < PLAYBACK_CACHE_MS) {
+            return@withLock cached.third
         }
 
-        val finalUrl = resp.request.url.toString()
-        val pageHtml = resp.bodyString()
-        Log.d(TAG, "extractAllVideos: download page status=${resp.code} finalUrl=$finalUrl htmlLen=${pageHtml.length}")
-
-        if (pageHtml.isBlank()) return emptyList()
-
-        val doc = Jsoup.parse(pageHtml)
-        val ext = if (episodeUrl.endsWith(".mp4", ignoreCase = true)) ".mp4" else ".mkv"
-
-        val rawFilename = Uri.decode(episodeUrl.substringBefore("?").substringAfterLast("/"))
-        val realFilename = doc.selectFirst("#dl-file-name, .dl-file-name")?.text()?.trim() ?: rawFilename
+        val downloadPageUrl = freshDownloadUrl(episodeUrl)
+        val doc = loadDownloadPage(downloadPageUrl)
+        val realFilename = doc.selectFirst("#dl-file-name, .dl-file-name")?.text()?.trim()
+            ?: doc.selectFirst("#file-details[data-file-name]")?.attr("data-file-name").orEmpty()
         val fileSize = doc.selectFirst("#dl-stat-size")?.text()?.trim()
         val fileQuality = doc.selectFirst("#dl-stat-quality")?.text()?.trim()
-            ?: (Regex("""\[(\d+p)]""").find(realFilename)?.groupValues?.get(1) ?: prefQuality)
+            ?: Regex("""\[(\d+p)]""").find(realFilename)?.groupValues?.get(1)
+            ?: prefQuality
         val fileCodec = doc.selectFirst("#dl-stat-codec")?.text()?.trim() ?: "AV1"
-        val audioTag = subdubRegex.find(realFilename)?.groupValues?.get(1) ?: ""
-        val audioSuffix = if (audioTag.isNotBlank()) " [$audioTag]" else ""
-        val sizeLabel = if (!fileSize.isNullOrBlank()) " · $fileSize" else ""
-        val qualLabel = "$fileCodec · $fileQuality$audioSuffix$sizeLabel"
+        val audioTag = subdubRegex.find(realFilename)?.groupValues?.get(1)
+        val qualLabel = buildString {
+            append("$fileCodec · $fileQuality")
+            if (!audioTag.isNullOrBlank()) append(" [$audioTag]")
+            if (!fileSize.isNullOrBlank()) append(" · $fileSize")
+        }
+        val resolution = Regex("""(\d{3,4})p""").find(fileQuality)?.groupValues?.get(1)?.toIntOrNull()
         val vHeaders = getVideoHeaders()
-
         val videos = mutableListOf<Video>()
 
-        // 1. Direct stream link from [data-stream] or data attributes
-        val streamData = doc.selectFirst("[data-stream]")?.attr("data-stream")?.takeIf { it.isNotBlank() }
-            ?: doc.selectFirst("[data-src*='/r/'], [data-url*='/r/']")?.let {
-                it.attr("data-src").ifBlank { it.attr("data-url") }
-            }?.takeIf { it.isNotBlank() }
-
-        // 2. Video player iframe (/r/ or direct)
-        val iframeSrc = doc.selectFirst("iframe#anime-video-player, iframe.anime-video-player, iframe[src*='/r/'], iframe[src*='/stream/'], iframe[src*='/watch/'], iframe[src*='cdn']")?.let {
-            it.attr("abs:src").ifBlank { it.attr("src") }
-        }?.takeIf { it.isNotBlank() }
-
-        // 3. Fallback regex in page script
-        val scriptStreamLink = Regex("""['"](/r/[a-zA-Z0-9_\-]+)['"]""").find(pageHtml)?.groupValues?.get(1)
-            ?: Regex("""['"](https?://[^'"]*cdn[^'"]*/(?:stream|watch|dl|dash)/[^'"]+)['"]""").find(pageHtml)?.groupValues?.get(1)
-
-        val directVideoSrc = doc.selectFirst("video source[src], video[src]")?.let {
-            it.attr("abs:src").ifBlank { it.attr("src") }
-        }?.takeIf { it.isNotBlank() }
-
-        val candidateLinks = listOfNotNull(streamData, iframeSrc, scriptStreamLink, directVideoSrc).distinct()
-        Log.d(TAG, "extractAllVideos: candidateLinks=$candidateLinks")
-
-        for (candidate in candidateLinks) {
-            val resolved = if (candidate.contains("/stream/") || candidate.contains("/watch/") || candidate.contains("/dash/") || candidate.contains("/dl/")) {
-                sanitizeCdnDomain(candidate)
-            } else {
-                resolveRedirect(candidate, refererUrl = encodedDownloadPageUrl)
+        // Older templates exposed the links through get_ddl rather than SSR.
+        val ddlToken = Regex("""['"](A{4,}[A-Za-z0-9_\-]{10,})['"]""")
+            .find(doc.select("script").joinToString("\n") { it.data() })?.groupValues?.get(1)
+        val ddl = if (ddlToken != null) {
+            try {
+                val encodedFile = downloadPageUrl.toHttpUrl().encodedPath.substringAfterLast('/')
+                client.newCall(
+                    GET(
+                        "$baseUrl/get_ddl/$encodedFile",
+                        headers.newBuilder()
+                            .set("Accept", "application/json")
+                            .set("Referer", downloadPageUrl)
+                            .set("X-Ddl-Token", ddlToken)
+                            .set("Sec-Fetch-Dest", "empty")
+                            .set("Sec-Fetch-Mode", "cors")
+                            .build(),
+                    ),
+                ).awaitSuccess().bodyString().parseAs<DdlResponse>().takeIf { it.success }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                null
             }
-            Log.d(TAG, "extractAllVideos: candidate=$candidate resolved=$resolved")
-            if (resolved != null && (resolved.contains("/stream/") || resolved.contains("/watch/") || resolved.contains("/dash/") || resolved.contains("/dl/"))) {
-                val dlUrl = toDlUrl(resolved, ext)
-                val streamUrl = toStreamUrl(resolved, ext)
-                videos.add(Video(videoUrl = dlUrl, videoTitle = "$qualLabel · Direct DL", headers = vHeaders))
-                videos.add(Video(videoUrl = streamUrl, videoTitle = "$qualLabel · Stream", headers = vHeaders))
-                break
+        } else {
+            null
+        }
+
+        val downloadLinks = listOfNotNull(
+            doc.selectFirst("#download-now-btn[data-href]")?.attr("data-href"),
+            doc.selectFirst("a#download-link[href], a[href*='/dl/']")?.attr("href"),
+            ddl?.downloadLink,
+            ddl?.ddl,
+        ).filter { it.isNotBlank() }.distinct()
+        for (path in downloadLinks) {
+            val link = resolveRedirect(path, downloadPageUrl) ?: continue
+            if (link.isHtml) continue
+            videos.add(
+                Video(
+                    videoUrl = withMediaHint(link.url, realFilename),
+                    videoTitle = "$qualLabel · Direct DL",
+                    headers = vHeaders,
+                    resolution = resolution,
+                ),
+            )
+        }
+
+        val streamLinks = listOfNotNull(
+            doc.selectFirst("[data-stream]")?.attr("data-stream"),
+            doc.selectFirst("iframe#anime-video-player, iframe.anime-video-player")?.attr("src"),
+            doc.selectFirst("video source[src], video[src], dash-video[src]")?.attr("src"),
+            ddl?.streamLink,
+            ddl?.watchLink,
+        ).filter { it.isNotBlank() }.distinct()
+        for (path in streamLinks) {
+            for (url in streamUrls(path, downloadPageUrl)) {
+                videos.add(
+                    Video(
+                        videoUrl = withMediaHint(url, realFilename),
+                        videoTitle = "$qualLabel · Stream",
+                        headers = vHeaders,
+                        resolution = resolution,
+                    ),
+                )
             }
         }
 
-        // Direct stream if download page itself redirected to stream/watch
-        if (videos.isEmpty() && (finalUrl.contains("/stream/") || finalUrl.contains("/watch/") || finalUrl.contains("/dl/"))) {
-            val dlUrl = toDlUrl(finalUrl, ext)
-            val streamUrl = toStreamUrl(finalUrl, ext)
-            videos.add(Video(videoUrl = dlUrl, videoTitle = "$qualLabel · Direct DL", headers = vHeaders))
-            videos.add(Video(videoUrl = streamUrl, videoTitle = "$qualLabel · Stream", headers = vHeaders))
-        }
-
-        // Direct player links on page
-        if (videos.isEmpty()) {
-            val linkCandidate = doc.selectFirst("a[href*='/r/'], a[href*='/stream/'], a[href*='/watch/'], a[href*='/dl/']")?.attr("href")
-            if (!linkCandidate.isNullOrBlank()) {
-                val resolved = resolveRedirect(linkCandidate, refererUrl = encodedDownloadPageUrl)
-                if (resolved != null && (resolved.contains("/stream/") || resolved.contains("/watch/") || resolved.contains("/dl/"))) {
-                    val dlUrl = toDlUrl(resolved, ext)
-                    val streamUrl = toStreamUrl(resolved, ext)
-                    videos.add(Video(videoUrl = dlUrl, videoTitle = "$qualLabel · Direct DL", headers = vHeaders))
-                    videos.add(Video(videoUrl = streamUrl, videoTitle = "$qualLabel · Stream", headers = vHeaders))
-                }
-            }
-        }
-
-        // 4. Torrent link if enabled
         if (preferences.getBoolean(PREF_SHOW_TORRENT_KEY, PREF_SHOW_TORRENT_DEFAULT)) {
-            val torrentLink = doc.selectFirst("a#torrent-btn, a[href*='/r/']:has(.fa-magnet), a[href^='magnet:']")?.attr("href")
-            if (!torrentLink.isNullOrBlank()) {
-                val torrentUrl = if (torrentLink.startsWith("magnet:")) torrentLink else resolveRedirect(torrentLink, refererUrl = encodedDownloadPageUrl)
-                if (torrentUrl != null) {
-                    videos.add(Video(videoUrl = torrentUrl, videoTitle = "$qualLabel · Torrent", headers = vHeaders))
-                }
+            val path = doc.selectFirst("a#torrent-btn[href], a[href^='magnet:']")?.attr("href")
+                ?: ddl?.torrentLink
+            val torrentUrl = if (path?.startsWith("magnet:") == true) path else resolveRedirect(path, downloadPageUrl)?.url
+            if (torrentUrl != null) {
+                videos.add(Video(videoUrl = torrentUrl, videoTitle = "$qualLabel · Torrent", headers = vHeaders))
             }
         }
 
-        Log.d(TAG, "extractAllVideos: returning ${videos.size} videos")
-        return videos
+        val result = videos.distinctBy { it.videoUrl to it.videoTitle }.sortVideos()
+        if (result.isEmpty()) {
+            throw IOException("The download page did not provide a playable video. Open the episode in WebView and retry.")
+        }
+        cachedPlayback = Triple(cacheKey, SystemClock.elapsedRealtime(), result)
+        result
     }
 
-    private suspend fun resolveRedirect(path: String?, refererUrl: String = baseUrl, depth: Int = 0): String? {
-        if (path.isNullOrBlank() || depth > 5) return null
-        val target = if (path.startsWith("/")) "$baseUrl$path" else sanitizeCdnDomain(path)
-        return try {
-            noRedirectClient.newCall(
-                GET(
-                    target,
-                    headers.newBuilder()
-                        .set("Referer", refererUrl)
-                        .set("Sec-Fetch-Site", "same-origin")
-                        .build(),
-                ),
-            ).await().use { resp ->
-                val loc = resp.header("Location")
-                Log.d(TAG, "resolveRedirect: target=$target code=${resp.code} loc=$loc")
-                when {
-                    !loc.isNullOrBlank() -> {
-                        val nextUrl = if (loc.startsWith("/")) "$baseUrl$loc" else loc
-                        val cleanNext = sanitizeCdnDomain(nextUrl)
-                        if (cleanNext.contains("/r/")) resolveRedirect(cleanNext, refererUrl, depth + 1) else cleanNext
-                    }
-
-                    resp.isSuccessful -> sanitizeCdnDomain(resp.request.url.toString())
-
-                    else -> null
-                }
+    private suspend fun freshDownloadUrl(episodeUrl: String): String {
+        val episode = siteUrl(episodeUrl)
+        val download = if (episode.encodedPath.startsWith("/download/")) {
+            // Keep old library entries working, but never reuse their expired token.
+            episode.newBuilder().fragment(null).build()
+        } else {
+            val params = episode.fragment.orEmpty().split('&').associate {
+                it.substringBefore('=') to Uri.decode(it.substringAfter('=', ""))
             }
+            val season = params["season"]?.toIntOrNull() ?: 1
+            val number = params["ep"]?.toIntOrNull() ?: throw IOException("Refresh the episode list before playing.")
+            val slug = episode.pathSegments.lastOrNull { it.isNotBlank() }
+                ?: throw IOException("Missing anime identifier.")
+            val qualities = listOf(prefQuality) + QUALITY_VALUES.filter { it != prefQuality }
+            var href: String? = null
+            for (quality in qualities) {
+                val episodesUrl = "$baseUrl/episodes/$slug/$season/${Uri.encode(quality)}"
+                val body = client.newCall(
+                    GET(episodesUrl, headers.newBuilder().set("Referer", "$baseUrl/anime/$slug").build()),
+                ).awaitSuccess().bodyString()
+                val page = Jsoup.parse(body, episodesUrl)
+                checkWebsiteVerification(page)
+                href = if (body.trimStart().startsWith("[")) {
+                    body.parseAs<List<EpisodeItem>>().firstOrNull { it.num == number }?.href
+                } else {
+                    page.select("a[href*='/download/']").firstOrNull { link ->
+                        val container = link.closest(".episode-item, tr, li, .episode, .card")
+                        extractEpisodeNumber(link.text(), container?.text().orEmpty(), -1) == number
+                    }?.attr("href")
+                }
+                if (!href.isNullOrBlank()) break
+            }
+            siteUrl(href?.takeIf { it.isNotBlank() } ?: throw IOException("Episode $number is not available at the selected resolutions."))
+        }
+
+        val token = client.newCall(
+            GET(
+                "$baseUrl/get_token",
+                headers.newBuilder().set("Accept", "application/json").set("Referer", download.toString()).build(),
+                cache = CacheControl.FORCE_NETWORK,
+            ),
+        ).awaitSuccess().bodyString().parseAs<Av1TokenResponseDto>().token
+            ?: throw IOException("The website did not issue a download token. Open the source in WebView and retry.")
+        return download.newBuilder().setQueryParameter("token", token).build().toString()
+    }
+
+    private suspend fun loadDownloadPage(downloadPageUrl: String): Document {
+        val slug = downloadPageUrl.toHttpUrl().pathSegments.getOrNull(1)
+        val pageHeaders = headers.newBuilder().set("Referer", "$baseUrl/anime/$slug").build()
+        var doc = client.newCall(GET(downloadPageUrl, pageHeaders, cache = CacheControl.FORCE_NETWORK)).awaitSuccess().useAsJsoup()
+        var adChecks = 0
+        var reloads = 0
+        while (true) {
+            checkWebsiteVerification(doc)
+            val state = doc.selectFirst("#main-content[data-state]")?.attr("data-state").orEmpty()
+            when (state) {
+                "adcheck" -> {
+                    if (++adChecks > MAX_ADCHECK_SUBMITS) throw IOException("The download verification failed. Allow website cookies in WebView and retry.")
+                    val form = doc.selectFirst("form#ddl-adcheck-form")
+                        ?: throw IOException("The download verification form is missing.")
+                    val body = FormBody.Builder().apply {
+                        form.select("input[name]:not([disabled])").forEach { add(it.attr("name"), it.attr("value")) }
+                    }.build()
+                    val action = resolveUrl(form.attr("action").ifBlank { downloadPageUrl }, doc.location())
+                        ?: throw IOException("Invalid download verification URL.")
+                    doc = client.newCall(
+                        POST(
+                            action,
+                            pageHeaders.newBuilder().set("Referer", downloadPageUrl).set("Origin", baseUrl).build(),
+                            body,
+                        ),
+                    ).awaitSuccess().useAsJsoup()
+                }
+
+                "preparing" -> {
+                    if (++reloads > MAX_PREPARE_RELOADS) throw IOException("The website is still preparing this video. Please retry shortly.")
+                    delay(DOWNLOAD_PREPARE_DELAY_MS)
+                    doc = client.newCall(GET(downloadPageUrl, pageHeaders, cache = CacheControl.FORCE_NETWORK)).awaitSuccess().useAsJsoup()
+                }
+
+                "loading" -> {
+                    val linksPath = doc.selectFirst("#main-content[data-links-url]")?.attr("data-links-url")
+                    val linksUrl = linksPath?.let { resolveUrl(it, doc.location()) }
+                        ?: throw IOException("The download links endpoint is missing.")
+                    var adsOk = doc.selectFirst("#main-content[data-ad-check-key]")
+                        ?.attr("data-ad-check-key")?.isNotBlank() == true
+                    var shouldReload = false
+                    while (true) {
+                        val body = FormBody.Builder().apply {
+                            if (adsOk) add("ads_ok", "1")
+                        }.build()
+                        val response = client.newCall(
+                            POST(
+                                linksUrl,
+                                pageHeaders.newBuilder()
+                                    .set("Accept", "application/json")
+                                    .set("Referer", downloadPageUrl)
+                                    .set("Origin", baseUrl)
+                                    .set("Sec-Fetch-Dest", "empty")
+                                    .set("Sec-Fetch-Mode", "cors")
+                                    .build(),
+                                body,
+                            ),
+                        ).await()
+                        if (response.code == 429) {
+                            response.close()
+                            throw IOException("Too many requests. Please wait a minute, then retry.")
+                        }
+                        if (!response.isSuccessful) {
+                            val code = response.code
+                            response.close()
+                            throw IOException("HTTP error $code")
+                        }
+                        val links = response.bodyString().parseAs<DownloadLinksResponse>()
+                        when (links.state) {
+                            "ready" -> {
+                                links.playerHtml?.takeIf { it.isNotBlank() }?.let { html ->
+                                    doc.selectFirst(".dl-watch")?.prepend(html) ?: doc.body().append(html)
+                                }
+                                links.detailsHtml?.takeIf { it.isNotBlank() }?.let { html ->
+                                    doc.selectFirst(".dl-side")?.prepend(html) ?: doc.body().append(html)
+                                }
+                                return doc
+                            }
+
+                            "preparing" -> {
+                                if (++reloads > MAX_PREPARE_RELOADS) {
+                                    throw IOException("The website is still preparing this video. Please retry shortly.")
+                                }
+                                delay(DOWNLOAD_PREPARE_DELAY_MS)
+                            }
+
+                            "adcheck" -> {
+                                if (++adChecks > MAX_ADCHECK_SUBMITS) {
+                                    throw IOException("The download verification failed. Allow website cookies in WebView and retry.")
+                                }
+                                if (!adsOk) {
+                                    adsOk = true
+                                } else {
+                                    shouldReload = true
+                                    break
+                                }
+                            }
+
+                            "human_check" -> throw IOException("Website verification required. Open the episode in WebView, complete verification, then retry.")
+
+                            else -> throw IOException(links.message ?: "The website could not prepare this video.")
+                        }
+                    }
+                    if (shouldReload) {
+                        doc = client.newCall(GET(downloadPageUrl, pageHeaders, cache = CacheControl.FORCE_NETWORK))
+                            .awaitSuccess().useAsJsoup()
+                    }
+                }
+
+                "adblock", "error" -> throw IOException(doc.selectFirst("#error-message")?.text() ?: "The website could not prepare this video.")
+
+                else -> return doc
+            }
+        }
+    }
+
+    private fun checkWebsiteVerification(doc: Document) {
+        if (doc.selectFirst("script#anubis_challenge") != null) {
+            throw IOException("Website verification required. Open AV1Encodes in WebView, wait for the page to load, then retry.")
+        }
+        if (doc.location().contains("/home/blocked") || doc.title().contains("Access Blocked", ignoreCase = true)) {
+            throw IOException("The download session was rejected. Refresh the episode list and retry.")
+        }
+    }
+
+    private suspend fun streamUrls(path: String, referer: String): List<String> {
+        val link = resolveRedirect(path, referer) ?: return emptyList()
+        if (!link.isHtml) return listOf(link.url)
+        return try {
+            val doc = client.newCall(GET(link.url, getVideoHeaders().newBuilder().set("Referer", referer).build()))
+                .awaitSuccess().useAsJsoup()
+            checkWebsiteVerification(doc)
+            doc.select("dash-video[src], video source[src], video[src]")
+                .mapNotNull { resolveUrl(it.attr("src"), doc.location()) }
+                .distinct()
         } catch (e: Exception) {
-            Log.e(TAG, "resolveRedirect failed for $path: ${e.message}")
+            if (e is CancellationException) throw e
+            emptyList()
+        }
+    }
+
+    private data class ResolvedLink(val url: String, val isHtml: Boolean)
+
+    private suspend fun resolveRedirect(path: String?, refererUrl: String = baseUrl): ResolvedLink? {
+        if (path.isNullOrBlank()) return null
+        var target = resolveUrl(path, refererUrl)?.toHttpUrlOrNull() ?: return null
+        val visited = mutableSetOf(target)
+        return try {
+            repeat(MAX_REDIRECTS) {
+                val next = noRedirectClient.newCall(GET(target.toString(), getVideoHeaders().newBuilder().set("Referer", refererUrl).build()))
+                    .await().use { response ->
+                        when {
+                            response.code in listOf(301, 302, 303, 307, 308) -> response.header("Location")?.let { response.request.url.resolve(it) }
+
+                            response.isSuccessful -> {
+                                val type = response.header("Content-Type").orEmpty()
+                                val peek = response.peekBody(HTML_PEEK_BYTES).string().trimStart()
+                                val isHtml = type.contains("text/html", ignoreCase = true) ||
+                                    peek.startsWith("<!doctype html", ignoreCase = true) || peek.startsWith("<html", ignoreCase = true)
+                                return ResolvedLink(response.request.url.toString(), isHtml)
+                            }
+
+                            else -> return null
+                        }
+                    } ?: return null
+                if (!visited.add(next)) return null
+                target = next
+            }
+            null
+        } catch (_: IOException) {
             null
         }
     }
 
-    private fun sanitizeCdnDomain(url: String): String = url
-        .replace("av1encodes.com", "animealpha.cc")
-        .replace("av1please.com", "animealpha.cc")
-
-    private fun toStreamUrl(url: String, ext: String = ".mkv"): String {
-        val clean = sanitizeCdnDomain(url)
-            .replace("/watch/", "/stream/")
-            .replace("/dl/", "/stream/")
-            .replace("/dash/", "/stream/")
-            .substringBefore("/manifest.mpd")
-        return if (clean.contains("#")) clean else "$clean#$ext"
+    private fun resolveUrl(path: String, base: String): String? {
+        val url = base.toHttpUrlOrNull()?.resolve(path) ?: return null
+        return UrlUtils.fixUrl(url.toString(), baseUrl)
     }
 
-    private fun toDlUrl(url: String, ext: String = ".mkv"): String {
-        val clean = sanitizeCdnDomain(url)
-            .replace("/watch/", "/dl/")
-            .replace("/stream/", "/dl/")
-            .replace("/dash/", "/dl/")
-            .substringBefore("/manifest.mpd")
-        return if (clean.contains("#")) clean else "$clean#$ext"
+    private fun siteUrl(path: String): HttpUrl {
+        val url = UrlUtils.fixUrl(path, baseUrl).toHttpUrl()
+        // Only migrate the source origin. CDN subdomains still use av1please.com.
+        return if (url.host == "av1encodes.com" || url.host == "av1please.com") {
+            val origin = baseUrl.toHttpUrl()
+            url.newBuilder().scheme(origin.scheme).host(origin.host).build()
+        } else {
+            url
+        }
+    }
+
+    private fun withMediaHint(url: String, filename: String): String {
+        val parsed = url.toHttpUrl()
+        if (parsed.encodedPath.endsWith(".mpd") || parsed.encodedPath.endsWith(".m3u8") || parsed.fragment != null) return url
+        val ext = filename.substringAfterLast('.', "").lowercase(Locale.US)
+        return if (ext == "mkv" || ext == "mp4") parsed.newBuilder().fragment(".$ext").build().toString() else url
     }
 
     // ══════════════════════════════════════════════════════════════════════════
@@ -1043,10 +1258,11 @@ class AV1Encodes : Source() {
     // ══════════════════════════════════════════════════════════════════════════
 
     override fun getFilterList(): AnimeFilterList = AnimeFilterList(
-        AnimeFilter.Header("Note: Genre overrides Sort and Type"),
         SortFilter(),
         TypeFilter(),
         GenreFilter(),
+        YearFromFilter(),
+        YearToFilter(),
     )
 
     // ══════════════════════════════════════════════════════════════════════════
@@ -1064,8 +1280,11 @@ class AV1Encodes : Source() {
     // ══════════════════════════════════════════════════════════════════════════
 
     companion object {
-        private const val TAG = "AV1Encodes"
-        private const val DESKTOP_UA =
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        private const val PLAYBACK_CACHE_MS = 60_000L
+        private const val DOWNLOAD_PREPARE_DELAY_MS = 5_000L
+        private const val MAX_PREPARE_RELOADS = 6
+        private const val MAX_ADCHECK_SUBMITS = 2
+        private const val MAX_REDIRECTS = 8
+        private const val HTML_PEEK_BYTES = 512L
     }
 }

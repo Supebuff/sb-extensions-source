@@ -1,6 +1,7 @@
 package eu.kanade.tachiyomi.animeextension.all.animex.hosts
 
 import eu.kanade.tachiyomi.animeextension.all.animex.ANIMEX_API_UA
+import eu.kanade.tachiyomi.animeextension.all.animex.Animex
 import eu.kanade.tachiyomi.animeextension.all.animex.AnimexProxy
 import eu.kanade.tachiyomi.animeextension.all.animex.SourcesResponse
 import eu.kanade.tachiyomi.animesource.model.Track
@@ -28,6 +29,7 @@ interface HostResolver {
         baseHeaders: Headers,
         proxy: AnimexProxy,
         json: Json,
+        watchPath: String = "",
     ): List<Video>
 }
 
@@ -54,6 +56,7 @@ abstract class BaseAnmxResolver : HostResolver {
         baseHeaders: Headers,
         proxy: AnimexProxy,
         json: Json,
+        watchPath: String,
     ): List<Video> {
         val sourcesRequest = GET("https://pp.animex.one/rest/api/sources?id=$slug&epNum=$epNum&type=$type&providerId=$id", baseHeaders)
         val sourcesData = try {
@@ -65,10 +68,19 @@ abstract class BaseAnmxResolver : HostResolver {
             return emptyList()
         }
 
-        val subtitleTracks = sourcesData.tracks?.mapNotNull { track ->
-            val trackUrl = track.url ?: return@mapNotNull null
-            Track(absoluteUrl(trackUrl), track.label ?: track.lang ?: "English")
-        } ?: emptyList()
+        val subtitleTracks = sourcesData.tracks
+            ?.filterNot { it.kind.equals("thumbnails", ignoreCase = true) }
+            ?.mapNotNull { track ->
+                val trackUrl = track.url ?: return@mapNotNull null
+                Track(absoluteUrl(trackUrl), track.label ?: track.lang ?: "English")
+            } ?: emptyList()
+
+        val thumbnailInternalData = sourcesData.tracks
+            ?.firstOrNull { it.kind.equals("thumbnails", ignoreCase = true) }
+            ?.url
+            ?.takeIf { it.isNotBlank() }
+            ?.let { "${Animex.THUMBNAILS_PREFIX}${absoluteUrl(it)}" }
+            .orEmpty()
 
         val providerVideos = mutableListOf<Video>()
         val providerName = displayName.uppercase()
@@ -101,7 +113,7 @@ abstract class BaseAnmxResolver : HostResolver {
                         subtitleList = subtitleTracks,
                     ).map { video ->
                         val cleanUrl = if (video.videoUrl.startsWith("//")) "https:${video.videoUrl}" else video.videoUrl
-                        video.copy(videoUrl = cleanUrl)
+                        video.copy(videoUrl = cleanUrl, internalData = thumbnailInternalData)
                     }
                     providerVideos.addAll(playlistVideos)
                 } catch (_: Exception) {
@@ -112,6 +124,7 @@ abstract class BaseAnmxResolver : HostResolver {
                             videoTitle = qualityLabel,
                             headers = videoHeaders,
                             subtitleTracks = subtitleTracks,
+                            internalData = thumbnailInternalData,
                         ),
                     )
                 }
@@ -179,6 +192,7 @@ abstract class BaseAnmxResolver : HostResolver {
                     subtitleTracks = proxiedSubtitles,
                     audioTracks = video.audioTracks,
                     headers = video.headers,
+                    internalData = video.internalData,
                 )
             }
         }

@@ -1,12 +1,12 @@
-import keiyoushi.gradle.extensions.baseVersionCode
-
 plugins {
     alias(kei.plugins.multisrc)
 }
 
-baseVersionCode = 3
+yuzono {
+    baseVersionCode = 4
+    libVersion = "16"
+}
 
 dependencies {
-    implementation(project(":core"))
-    implementation(libs.commons.text)
+    implementation("org.apache.commons:commons-text:1.15.0")
 }

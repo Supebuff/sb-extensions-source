@@ -13,22 +13,27 @@ import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilter
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
+import eu.kanade.tachiyomi.animesource.model.Hoster
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Track
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
+import eu.kanade.tachiyomi.lib.episodemetadatafetcher.EpisodeMetadataFetcher
 import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.network.POST
-import eu.kanade.tachiyomi.lib.episodemetadatafetcher.EpisodeMetadataFetcher
-import extensions.utils.Source
+import keiyoushi.annotation.Source
+import keiyoushi.source.AniSource
+import keiyoushi.source.model.Related
+import keiyoushi.source.model.SAnimeUpdate
+import keiyoushi.utils.getPreferencesLazy
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -47,22 +52,22 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okio.Buffer
-import uy.kohesive.injekt.Injekt
-import uy.kohesive.injekt.api.get
+import uy.kohesive.injekt.injectLazy
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.TimeUnit
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
-class MovieBox : Source() {
+@Source
+abstract class MovieBox :
+    AniSource(),
+    ConfigurableAnimeSource {
 
-    override val name = "MovieBox"
-    override val baseUrl = "https://moviebox.ph"
-    override val lang = "all"
     override val supportsLatest = false
-    override val id: Long = 3508466391484419848L
+
+    private val preferences by getPreferencesLazy()
+    private val json: Json by injectLazy()
 
     private val m3u8Integration by lazy { M3u8Integration(client) }
 
@@ -91,46 +96,69 @@ class MovieBox : Source() {
     }
 
     private val videoListCache = ConcurrentHashMap<String, Pair<Long, List<Video>>>()
+    private val detailPathCache = ConcurrentHashMap<String, String>()
 
-    override suspend fun getVideoList(episode: SEpisode): List<Video> = withContext(Dispatchers.IO) {
-        val episodeUrl = episode.url
-        val parts = episodeUrl.split("|")
-        if (parts.size < 4) return@withContext emptyList()
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> {
+        val parts = episode.url.split("|")
+        if (parts.size < 4) return emptyList()
 
         val se = parts[0]
         val ep = parts[1]
         val idsString = parts[2]
         val mainDetailPath = parts[3]
+        val excluded = preferences.getStringSet(PREF_AUDIO_EXCLUDE_KEY, emptySet()) ?: emptySet()
 
-        val cacheKey = "$se|$ep|$mainDetailPath"
-        val cached = videoListCache[cacheKey]
-        if (cached != null && System.currentTimeMillis() - cached.first < 15 * 60 * 1000L && cached.second.isNotEmpty()) {
-            return@withContext cached.second
-        }
-
-        val subjectIds = idsString.split("~~").mapNotNull {
-            val p = it.split(":", limit = 2)
+        val subjectIds = idsString.split("~~").mapIndexedNotNull { index, item ->
+            val p = item.split(":", limit = 2)
             if (p.size == 2) {
                 val sid = p[0]
                 val langAndDp = p[1]
                 val lang = langAndDp.substringBefore("^")
-                val dp = if (langAndDp.contains("^")) langAndDp.substringAfter("^") else mainDetailPath
+                val dp = if (langAndDp.contains("^")) {
+                    langAndDp.substringAfter("^")
+                } else if (index == 0) {
+                    mainDetailPath
+                } else {
+                    ""
+                }
                 Triple(sid, lang, dp)
-            } else null
+            } else {
+                null
+            }
         }
 
-        val excluded = preferences.getStringSet(PREF_AUDIO_EXCLUDE_KEY, emptySet()) ?: emptySet()
         val activeSubjects = subjectIds.filterNot { sub ->
-            val langTag = sub.second.replace("dub", "").replace("dubbed", "").trim()
-            excluded.contains(sub.second) || excluded.contains(langTag)
+            excluded.any { pref -> matchesLanguage(sub.second, pref) }
         }.ifEmpty { subjectIds }
 
-        val videos = activeSubjects.map { (sid, lang, dp) ->
-            async {
-                fetchVideosForSubject(sid, lang, se, ep, dp)
-            }
-        }.awaitAll().flatten()
+        val preferredAudio = preferences.getString(PREF_AUDIO_KEY, PREF_AUDIO_DEFAULT) ?: PREF_AUDIO_DEFAULT
+        return activeSubjects.sortedByDescending { matchesLanguage(it.second, preferredAudio) }.map { (sid, lang, dp) ->
+            Hoster(
+                hosterName = lang.ifBlank { "MovieBox" },
+                hosterUrl = "$se|$ep|$sid|$lang|$dp|$mainDetailPath",
+            )
+        }
+    }
 
+    override suspend fun fetchVideoList(hoster: Hoster): List<Video> = withContext(Dispatchers.IO) {
+        val parts = hoster.hosterUrl.split("|", limit = 6)
+        if (parts.size < 6) return@withContext emptyList()
+
+        val se = parts[0]
+        val ep = parts[1]
+        val sid = parts[2]
+        val lang = parts[3]
+        val dp = parts[4]
+        val mainDetailPath = parts[5]
+
+        val enableDash = preferences.getBoolean(PREF_ENABLE_DASH_KEY, PREF_ENABLE_DASH_DEFAULT)
+        val cacheKey = "$se|$ep|$sid|$lang|$mainDetailPath|$enableDash"
+        val cached = videoListCache[cacheKey]
+        if (cached != null && System.currentTimeMillis() - cached.first < 15 * 60 * 1000L && cached.second.isNotEmpty()) {
+            return@withContext cached.second.sortVideos()
+        }
+
+        val videos = fetchVideosForSubject(sid, lang, se, ep, dp)
         val sorted = videos.sortVideos()
         val processed = m3u8Integration.processVideoList(sorted)
         if (processed.isNotEmpty()) {
@@ -138,7 +166,7 @@ class MovieBox : Source() {
             val nextEpNum = ep.toIntOrNull()?.plus(1)
             if (nextEpNum != null && se.toIntOrNull() != null) {
                 CoroutineScope(Dispatchers.IO).launch {
-                    prefetchEpisodeVideos(activeSubjects, se, nextEpNum.toString(), mainDetailPath)
+                    prefetchEpisodeVideos(listOf(Triple(sid, lang, dp)), se, nextEpNum.toString(), mainDetailPath)
                 }
             }
         }
@@ -151,7 +179,9 @@ class MovieBox : Source() {
         nextEp: String,
         mainDetailPath: String,
     ) {
-        val nextCacheKey = "$se|$nextEp|$mainDetailPath"
+        val enableDash = preferences.getBoolean(PREF_ENABLE_DASH_KEY, PREF_ENABLE_DASH_DEFAULT)
+        val excluded = preferences.getStringSet(PREF_AUDIO_EXCLUDE_KEY, emptySet()) ?: emptySet()
+        val nextCacheKey = "$se|$nextEp|$mainDetailPath|$enableDash|${excluded.sorted().joinToString(",")}"
         if (videoListCache.containsKey(nextCacheKey)) return
         try {
             val nextVideos = coroutineScope {
@@ -170,18 +200,27 @@ class MovieBox : Source() {
     }
 
     private val apiHosts = listOf(
+        "https://api3.aoneroom.com",
+        "https://api4sg.aoneroom.com",
+        "https://api6.aoneroom.com",
+        "https://api4.aoneroom.com",
+        "https://netfilm.world",
         "https://apig.inmoviebox.com",
         "https://api.inmoviebox.com",
-        "https://api-in.inmoviebox.com",
-        "https://api3.aoneroom.com",
-        "https://api6.aoneroom.com",
-        "https://api5.aoneroom.com",
-        "https://api4.aoneroom.com",
-        "https://api7.aoneroom.com",
-        "https://api4sg.aoneroom.com",
-        "https://netfilm.world",
-        "https://h5-api.aoneroom.com",
     )
+
+    @Volatile
+    private var lastWorkingHost: String? = null
+
+    private fun getOrderedCandidateHosts(): List<String> {
+        val preferredHost = getPreferredHost()
+        val sticky = lastWorkingHost
+        return buildList {
+            add(preferredHost)
+            if (!sticky.isNullOrBlank() && sticky != preferredHost) add(sticky)
+            apiHosts.forEach { if (it != preferredHost && it != sticky) add(it) }
+        }
+    }
 
     private val signingKeyDefault = "NzZpUmwwN3MweFNOOWpxbUVXQXQ3OUVCSlp1bElRSXNWNjRGWnIyTw=="
 
@@ -195,8 +234,8 @@ class MovieBox : Source() {
     // reject desktop browser UAs with HTTP 428 Forbidden; only the Android app's
     // Cronet UA is served. Video and API requests must both carry this UA
     // (verified live 2026-09).
-    private val MOVIEBOX_APP_UA =
-        "com.community.mbox.in/50020130 (Linux; U; Android 14; en_IN; SM-S918B; Build/UD1A.230803.041; Cronet/145.0.7582.0)"
+    private val movieboxAppUa =
+        "com.community.oneroom/50020130 (Linux; U; Android 14; en_IN; SM-S918B; Build/UD1A.230803.041; Cronet/145.0.7582.0)"
 
     private fun saveToken(token: String?) {
         if (!token.isNullOrBlank() && isTokenValid(token)) {
@@ -214,8 +253,7 @@ class MovieBox : Source() {
                 return saved!!
             }
 
-            val preferredHost = getPreferredHost()
-            val candidateHosts = listOf(preferredHost) + apiHosts.filter { it != preferredHost }
+            val candidateHosts = getOrderedCandidateHosts()
             for (host in candidateHosts) {
                 val url = "$host/wefeed-mobile-bff/tab/ranking-list?tabId=0&categoryType=4516404531735022304&page=1&perPage=1"
                 val request = GET(url, getApiHeaders(url, forceNoToken = true))
@@ -241,7 +279,6 @@ class MovieBox : Source() {
     }
 
     override fun headersBuilder(): Headers.Builder = super.headersBuilder()
-        .add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
         .add("Referer", "https://moviebox.ph/")
         .add("Origin", "https://moviebox.ph")
         .add("Accept", "application/json")
@@ -251,7 +288,7 @@ class MovieBox : Source() {
         val contentType = if (method == "POST") "application/json; charset=utf-8" else "application/json"
 
         return Headers.Builder()
-            .add("user-agent", MOVIEBOX_APP_UA)
+            .add("user-agent", movieboxAppUa)
             .add("accept", "application/json")
             .add("content-type", contentType)
             .add("connection", "keep-alive")
@@ -274,8 +311,8 @@ class MovieBox : Source() {
 
     private fun getClientInfo(): String = JsonObject(
         mapOf(
-            "package_name" to kotlinx.serialization.json.JsonPrimitive("com.community.mbox.in"),
-            "version_name" to kotlinx.serialization.json.JsonPrimitive("4.0.03.0920.03"),
+            "package_name" to kotlinx.serialization.json.JsonPrimitive("com.community.oneroom"),
+            "version_name" to kotlinx.serialization.json.JsonPrimitive("4.0.04.1127.03"),
             "version_code" to kotlinx.serialization.json.JsonPrimitive(50020130),
             "os" to kotlinx.serialization.json.JsonPrimitive("android"),
             "os_version" to kotlinx.serialization.json.JsonPrimitive("14"),
@@ -410,8 +447,7 @@ class MovieBox : Source() {
     }
 
     private fun safeGetJsonWithHeaders(urlPath: String, isPost: Boolean = false, bodyData: String? = null, token: String? = null, isDetails: Boolean = false, isPlayback: Boolean = false): Pair<JsonElement, Headers>? {
-        val preferredHost = getPreferredHost()
-        val candidateHosts = listOf(preferredHost) + apiHosts.filter { it != preferredHost }
+        val candidateHosts = getOrderedCandidateHosts()
         // Throttled-but-valid response kept as a last resort: if every host
         // reports cdnThrottleLevel=1 we still hand back something playable.
         var throttledFallback: Pair<JsonElement, Headers>? = null
@@ -436,7 +472,7 @@ class MovieBox : Source() {
             val url = host + adaptivePath
 
             // Signature rejection / key rotation: retry the same host once with
-            // the alternate signing key before moving to the next host.
+            // the alternate signing key only on auth/signature status codes.
             for (useAltKey in listOf(false, true)) {
                 val request = if (isPost) {
                     val body = bodyData.orEmpty().toRequestBody("application/json; charset=utf-8".toMediaType())
@@ -445,41 +481,54 @@ class MovieBox : Source() {
                     GET(url, getApiHeaders(url, token = token, isDetails = isDetails, isPlayback = isPlayback, useAltKey = useAltKey))
                 }
                 try {
-                    val response = client.newCall(request).execute()
-                    val body = response.body.string().trim()
-                    if (body.isEmpty() || body.contains("<html", ignoreCase = true) || !body.startsWith("{")) continue
-                    val jsonRes = json.parseToJsonElement(body)
-                    if (jsonRes.obj?.get("code")?.jsonPrimitive?.intOrNull != 0) continue
-                    if (isPlayback && urlPath.contains("play-info")) {
-                        val dataObj = jsonRes.obj?.get("data")?.obj
-                        val streams = dataObj?.get("streams")?.arr
-                        if (streams.isNullOrEmpty()) continue
-                        // Hosts report cdnThrottleLevel=1 when they front the
-                        // throttled sbcdn Edge-Cache CDN (~0.6 MB/s aggregate —
-                        // constant buffering) and 0 for the unthrottled
-                        // sacdn/CloudFront CDN (~6.7 MB/s). Prefer the fast
-                        // CDN; a throttled response is only a last resort.
-                        if (dataObj?.get("cdnThrottleLevel")?.jsonPrimitive?.intOrNull == 1) {
-                            if (throttledFallback == null) throttledFallback = Pair(jsonRes, response.headers)
+                    client.newCall(request).execute().use { response ->
+                        val code = response.code
+                        // Parameter error (e.g. invalid resource id): trying other hosts won't help.
+                        if (code == 400) return null
+                        // Auth/signature rejection: allow retry with alternate key.
+                        if (code == 401 || code == 403 || code == 407) {
                             continue
                         }
-                        // sacdn.hakunaymatata.com is a WORKING CDN: its URL is
-                        // derived from the stream's signCookie (CloudFront-Policy
-                        // resource) and plays fine with the full cookie + app UA
-                        // (verified live 2026-09). Only genuinely dead hosts
-                        // disqualify a response.
-                        val onlyBrokenCdn = streams.all {
-                            val u = it.obj?.get("url")?.str.orEmpty()
-                            val cookie = it.obj?.get("signCookie")?.str.orEmpty()
-                            val resolved = extractRealStreamUrl(u, cookie)
-                            resolved.contains("b164fbfb43477929") ||
-                                resolved.contains("macdn.aoneroom.com/other/")
+                        // Missing/unacceptable content on this host: move to next host without alt-key retry.
+                        if (code == 404 || code == 406) break
+
+                        val body = response.body.string().trim()
+                        if (body.isEmpty() || body.contains("<html", ignoreCase = true) || !body.startsWith("{")) break
+                        val jsonRes = json.parseToJsonElement(body)
+                        if (jsonRes.obj?.get("code")?.jsonPrimitive?.intOrNull != 0) break
+                        if (isPlayback && urlPath.contains("play-info")) {
+                            val dataObj = jsonRes.obj?.get("data")?.obj
+                            val streams = dataObj?.get("streams")?.arr
+                            if (streams.isNullOrEmpty()) break
+                            // Hosts report cdnThrottleLevel=1 when they front the
+                            // throttled sbcdn Edge-Cache CDN (~0.6 MB/s aggregate —
+                            // constant buffering) and 0 for the unthrottled
+                            // sacdn/CloudFront CDN (~6.7 MB/s). Prefer the fast
+                            // CDN; a throttled response is only a last resort.
+                            if (dataObj?.get("cdnThrottleLevel")?.jsonPrimitive?.intOrNull == 1) {
+                                if (throttledFallback == null) throttledFallback = Pair(jsonRes, response.headers)
+                                break
+                            }
+                            // sacdn.hakunaymatata.com is a WORKING CDN: its URL is
+                            // derived from the stream's signCookie (CloudFront-Policy
+                            // resource) and plays fine with the full cookie + app UA
+                            // (verified live 2026-09). Only genuinely dead hosts
+                            // disqualify a response.
+                            val onlyBrokenCdn = streams.all {
+                                val u = it.obj?.get("url")?.str.orEmpty()
+                                val cookie = it.obj?.get("signCookie")?.str.orEmpty()
+                                val resolved = extractRealStreamUrl(u, cookie)
+                                resolved.contains("b164fbfb43477929") ||
+                                    resolved.contains("macdn.aoneroom.com/other/")
+                            }
+                            if (onlyBrokenCdn) break
                         }
-                        if (onlyBrokenCdn) continue
+                        lastWorkingHost = host
+                        return Pair(jsonRes, response.headers)
                     }
-                    return Pair(jsonRes, response.headers)
-                } catch (e: Exception) {
-                    continue
+                } catch (_: Exception) {
+                    // Network/timeout failure on this host: move to the next host immediately.
+                    break
                 }
             }
         }
@@ -490,7 +539,16 @@ class MovieBox : Source() {
     // Uses the discovery/filter endpoint (paged, ~1M catalog) instead of the
     // ranking list, whose fixed ~52 entries made the catalogue stop scrolling
     // after three pages. Same request shape as the default browse filters.
-    override fun popularAnimeRequest(page: Int): Request {
+    override suspend fun getPopularAnime(page: Int): AnimesPage = withContext(Dispatchers.IO) {
+        client.newCall(buildPopularAnimeRequest(page)).execute().use(::parseListingResponse)
+    }
+
+    private fun parseListingResponse(response: Response): AnimesPage {
+        val data = parseDataObject(response) ?: return AnimesPage(emptyList(), false)
+        return parseSubjectListPage(data)
+    }
+
+    private fun buildPopularAnimeRequest(page: Int): Request {
         val host = getPreferredHost()
         val path = if (isMobileApi(host)) "/wefeed-mobile-bff/subject-api/list" else "/wefeed-h5api-bff/subject/filter"
         val url = "$host$path"
@@ -511,13 +569,12 @@ class MovieBox : Source() {
         return POST(url, getApiHeaders(url, "POST", bodyData), body)
     }
 
-    override fun popularAnimeParse(response: Response): AnimesPage {
-        val data = parseDataObject(response) ?: return AnimesPage(emptyList(), false)
-        return parseSubjectListPage(data)
+    // Search & Filters
+    override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage = withContext(Dispatchers.IO) {
+        client.newCall(buildSearchAnimeRequest(page, query, filters)).execute().use(::parseListingResponse)
     }
 
-    // Search & Filters
-    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
+    private fun buildSearchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
         val host = getPreferredHost()
         val isMobile = isMobileApi(host)
 
@@ -567,11 +624,6 @@ class MovieBox : Source() {
         return POST(url, getApiHeaders(url, "POST", bodyData), body)
     }
 
-    override fun searchAnimeParse(response: Response): AnimesPage {
-        val data = parseDataObject(response) ?: return AnimesPage(emptyList(), false)
-        return parseSubjectListPage(data)
-    }
-
     /**
      * Extracts the response's "data" object, transparently retrying through the
      * other API hosts when the preferred one answered with something that is
@@ -600,64 +652,107 @@ class MovieBox : Source() {
         }
     }
 
-    // Details
-    override fun animeDetailsRequest(anime: SAnime): Request {
-        val id = anime.url.substringAfterLast("/").substringBefore("|")
+    // Details & Episodes
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate = withContext(Dispatchers.IO) {
+        if (!fetchDetails && !fetchEpisodes) {
+            return@withContext SAnimeUpdate(anime, episodes)
+        }
+
+        val rawSegment = anime.url.substringAfterLast("/")
+        val id = rawSegment.substringBefore("|")
+        val detailFallback = rawSegment.substringAfter("|", "")
         val host = getPreferredHost()
         val path = if (isMobileApi(host)) "/wefeed-mobile-bff/subject-api/get" else "/wefeed-h5api-bff/detail"
         val param = if (id.all { it.isDigit() }) "subjectId" else "detailPath"
         val url = "$host$path?$param=$id"
-        return GET(url, getApiHeaders(url, isDetails = true))
-    }
 
-    override fun animeDetailsParse(response: Response): SAnime {
-        val xUser = response.header("x-user")
-        var token = xUser?.let { runCatching { json.parseToJsonElement(it).obj?.get("token")?.str }.getOrNull() }
-        saveToken(token)
+        val response = client.newCall(GET(url, getApiHeaders(url, isDetails = true))).execute()
+        val (xUser, respUrl, body) = response.use { resp ->
+            Triple(resp.header("x-user"), resp.request.url.toString(), resp.body.string())
+        }
 
-        val id = response.request.url.queryParameter("subjectId") ?: response.request.url.toString().substringAfterLast("/")
+        val headerToken = xUser?.let { runCatching { json.parseToJsonElement(it).obj?.get("token")?.str }.getOrNull() }
+        saveToken(headerToken)
+
         val cached = getCachedDetails(id)
-        val body = if (cached == null) response.body.string() else ""
+        var fetchedToken = headerToken
         val jsonRes = cached ?: if (!body.trim().startsWith("{")) {
-            val result = safeGetJsonWithHeaders("/wefeed-mobile-bff/subject-api/get?subjectId=$id", isDetails = true)
-            token = result?.second?.get("x-user")?.let { runCatching { json.parseToJsonElement(it).obj?.get("token")?.str }.getOrNull() }
-            saveToken(token)
+            val result = safeGetJsonWithHeaders("/wefeed-mobile-bff/subject-api/get?subjectId=$id", token = headerToken, isDetails = true)
+            result?.second?.get("x-user")
+                ?.let { runCatching { json.parseToJsonElement(it).obj?.get("token")?.str }.getOrNull() }
+                ?.also {
+                    fetchedToken = it
+                    saveToken(it)
+                }
             result?.first
         } else {
-            json.parseToJsonElement(body)
+            json.parseToJsonElement(body).also { putCachedDetails(id, it) }
         }
 
-        if (jsonRes != null) {
-            putCachedDetails(id, jsonRes)
+        val updatedAnime = if (fetchDetails) {
+            val data = jsonRes?.obj?.get("data")?.obj ?: throw Exception("Details not found")
+            val subject = data["subject"]?.obj ?: data
+            val sid = subject["subjectId"]?.str ?: data["subjectId"]?.str ?: id
+            val dp = subject["detailPath"]?.str
+                ?: subject["detailUrl"]?.str?.substringAfterLast("/")?.substringBefore("?")
+                ?: data["detailPath"]?.str
+                ?: data["detailUrl"]?.str?.substringAfterLast("/")?.substringBefore("?")
+                ?: ""
+
+            SAnime.create().apply {
+                title = subject["title"]?.str ?: anime.title
+                description = subject["description"]?.str
+                genre = subject["genre"]?.str
+                author = subject["countryName"]?.str
+                this.url = if (dp.isNotBlank()) "/movies/$sid|$dp" else "/movies/$sid"
+                status = SAnime.UNKNOWN
+                initialized = true
+            }
+        } else {
+            anime
         }
 
-        val data = jsonRes?.obj?.get("data")?.obj ?: throw Exception("Details not found")
-        val subject = data["subject"]?.obj ?: data
-        val sid = subject["subjectId"]?.str ?: data["subjectId"]?.str ?: id
-        val dp = subject["detailPath"]?.str
-            ?: subject["detailUrl"]?.str?.substringAfterLast("/")?.substringBefore("?")
-            ?: data["detailPath"]?.str
-            ?: data["detailUrl"]?.str?.substringAfterLast("/")?.substringBefore("?")
-            ?: ""
-
-        return SAnime.create().apply {
-            title = subject["title"]?.str ?: ""
-            description = subject["description"]?.str
-            genre = subject["genre"]?.str
-            author = subject["countryName"]?.str
-            url = if (dp.isNotBlank()) "/movies/$sid|$dp" else "/movies/$sid"
-            status = SAnime.UNKNOWN
-            initialized = true
+        val updatedEpisodes = if (fetchEpisodes) {
+            val parsed = parseEpisodeListFromJson(jsonRes, id, detailFallback, fetchedToken)
+            enrichEpisodes(parsed, updatedAnime.title.ifBlank { anime.title })
+        } else {
+            episodes
         }
+
+        SAnimeUpdate(updatedAnime, updatedEpisodes)
     }
 
-    override fun episodeListRequest(anime: SAnime): Request = animeDetailsRequest(anime)
+    override val hasRelatedAnime = true
+    override val relatedAnimeBySearch = false
 
-    override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> {
-        val episodes = super.getEpisodeList(anime)
+    override suspend fun fetchRelatedAnime(anime: SAnime): List<Related> = withContext(Dispatchers.IO) {
+        val id = anime.url.substringAfterLast("/").substringBefore("|")
+        val subDomain = "https://movie-box.co"
+        val url = "$subDomain/wefeed-h5api-bff/subject/detail-rec?subjectId=$id&page=1&perPage=12"
+        val h5Headers = super.headersBuilder()
+            .add("Origin", subDomain)
+            .add("Referer", "$subDomain/")
+            .add("Accept", "application/json")
+            .add("x-client-info", """{"timezone":"Asia/Calcutta"}""")
+            .add("x-request-lang", "en")
+            .build()
+        val related = client.newCall(GET(url, h5Headers)).execute().use { response ->
+            val currentId = response.request.url.queryParameter("subjectId")
+            val data = parseDataObject(response) ?: return@use emptyList()
+            parseSubjectListPage(data).animes.filterNot {
+                currentId != null && it.url.substringAfterLast("/").substringBefore("|") == currentId
+            }
+        }
+        listOfNotNull(related.takeIf { it.isNotEmpty() }?.let { Related("Recommended", it) })
+    }
+
+    private suspend fun enrichEpisodes(episodes: List<SEpisode>, showTitle: String): List<SEpisode> {
         val showThumbnails = preferences.getBoolean(PREF_THUMBNAILS_KEY, PREF_THUMBNAILS_DEFAULT)
-        val showTitle = anime.title
-
         if (showTitle.isBlank() || episodes.isEmpty()) return episodes
 
         // 1. Single movie enrichment
@@ -719,44 +814,53 @@ class MovieBox : Source() {
         return episodes
     }
 
-    override fun episodeListParse(response: Response): List<SEpisode> {
-        val xUser = response.header("x-user")
-        val headerToken = xUser?.let { runCatching { json.parseToJsonElement(it).obj?.get("token")?.str }.getOrNull() }
-        saveToken(headerToken)
-        val urlParts = response.request.url.toString().split("|")
-        val token = headerToken ?: (if (urlParts.size > 1) urlParts[1] else null)
-
-        val id = response.request.url.queryParameter("subjectId") ?: response.request.url.toString().substringAfterLast("/")
-        val cached = getCachedDetails(id)
-        val body = if (cached == null) response.body.string() else ""
-        val jsonRes = cached ?: if (!body.trim().startsWith("{")) {
-            safeGetJsonWithHeaders("/wefeed-mobile-bff/subject-api/get?subjectId=$id", token = token, isDetails = true)?.first
-        } else {
-            json.parseToJsonElement(body).also { putCachedDetails(id, it) }
-        }
-
+    private fun parseEpisodeListFromJson(
+        jsonRes: JsonElement?,
+        mainSubjectIdFallback: String,
+        fallbackDp: String,
+        token: String?,
+    ): List<SEpisode> {
         val data = jsonRes?.obj?.get("data")?.obj ?: return emptyList()
         val subjectObj = data["subject"]?.obj ?: data
         val mainSubjectId = subjectObj["subjectId"]?.str
-            ?: data["subjectId"]?.str ?: return emptyList()
-        val fallbackDp = if (urlParts.size > 1 && urlParts[1].isNotBlank() && !urlParts[1].all { it.isDigit() }) urlParts[1] else ""
+            ?: data["subjectId"]?.str ?: mainSubjectIdFallback
+        val dp = fallbackDp.takeIf { it.isNotBlank() && !it.all { c -> c.isDigit() } } ?: ""
         val detailPath = subjectObj["detailPath"]?.str
             ?: subjectObj["detailUrl"]?.str?.substringAfterLast("/")?.substringBefore("?")
             ?: data["detailPath"]?.str
             ?: data["detailUrl"]?.str?.substringAfterLast("/")?.substringBefore("?")
-            ?: fallbackDp
+            ?: dp
 
-        val allIds = mutableListOf<Pair<String, String>>()
-        allIds.add(Pair(mainSubjectId, subjectObj["lanName"]?.str ?: "Original"))
+        if (detailPath.isNotBlank()) {
+            detailPathCache[mainSubjectId] = detailPath
+        }
+
         val dubsArray = subjectObj["dubs"]?.arr ?: data["dubs"]?.arr
+        val mainDubItem = dubsArray?.find { it.obj?.get("subjectId")?.str == mainSubjectId }?.obj
+        val mainTitle = subjectObj["title"]?.str ?: data["title"]?.str ?: ""
+        val mainLang = mainDubItem?.get("lanName")?.str
+            ?: subjectObj["lanName"]?.str
+            ?: data["language"]?.str?.ifBlank { null }
+            ?: run {
+                val bracketTag = "\\[(.*?)\\]".toRegex().find(mainTitle)?.groupValues?.get(1)?.trim()
+                if (!bracketTag.isNullOrBlank()) "$bracketTag dub" else "Original"
+            }
+
+        val storedMainLang = if (detailPath.isNotBlank()) "$mainLang^$detailPath" else mainLang
+        val allIds = mutableListOf<Pair<String, String>>()
+        allIds.add(Pair(mainSubjectId, storedMainLang))
+
         dubsArray?.forEach {
-            val sid = it.obj?.get("subjectId")?.str
+            val sid = it.obj?.get("subjectId")?.str ?: return@forEach
             val lang = it.obj?.get("lanName")?.str ?: "Unknown"
             val dubDp = it.obj?.get("detailPath")?.str
                 ?: it.obj?.get("detailUrl")?.str?.substringAfterLast("/")?.substringBefore("?")
                 ?: ""
+            if (dubDp.isNotBlank()) {
+                detailPathCache[sid] = dubDp
+            }
             val storedLang = if (dubDp.isNotBlank()) "$lang^$dubDp" else lang
-            if (sid != null && allIds.none { p -> p.first == sid }) allIds.add(Pair(sid, storedLang))
+            if (allIds.none { p -> p.first == sid }) allIds.add(Pair(sid, storedLang))
         }
 
         val episodes = mutableListOf<SEpisode>()
@@ -859,9 +963,68 @@ class MovieBox : Source() {
         }
     }
 
-    override fun videoListRequest(episode: SEpisode): Request = throw UnsupportedOperationException("Not used")
+    private fun getLangSuffix(lang: String): String {
+        val cleanLang = when {
+            lang.contains("original", ignoreCase = true) -> "Original"
 
-    override fun videoListParse(response: Response): List<Video> = throw UnsupportedOperationException("Not used")
+            lang.contains("sub", ignoreCase = true) -> {
+                val base = lang.replace("(?i)sub(bed)?".toRegex(), "").trim()
+                if (base.isNotBlank()) "$base Sub" else "Sub"
+            }
+
+            lang.contains("dub", ignoreCase = true) -> {
+                val base = lang.replace("(?i)dub(bed)?".toRegex(), "").trim()
+                if (base.isNotBlank()) "$base Dub" else "Dub"
+            }
+
+            else -> lang.trim()
+        }
+        return if (cleanLang.isNotBlank()) " - $cleanLang" else ""
+    }
+
+    private suspend fun getDetailPathForSubject(sid: String): String {
+        detailPathCache[sid]?.let { return it }
+
+        // 1. Try movie-box.co H5 detail
+        try {
+            val url = "https://movie-box.co/wefeed-h5api-bff/detail?subjectId=$sid"
+            val req = GET(
+                url,
+                super.headersBuilder()
+                    .add("Origin", "https://movie-box.co")
+                    .add("Accept", "application/json")
+                    .build(),
+            )
+            client.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val body = resp.body.string()
+                    val root = json.parseToJsonElement(body).obj
+                    val dataObj = root?.get("data")?.obj
+                    val sObj = dataObj?.get("subject")?.obj ?: dataObj
+                    val dp = sObj?.get("detailPath")?.str
+                        ?: sObj?.get("detailUrl")?.str?.substringAfterLast("/")?.substringBefore("?")
+                    if (!dp.isNullOrBlank()) {
+                        detailPathCache[sid] = dp
+                        return dp
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+
+        // 2. Fallback to mobile BFF
+        try {
+            val detailsJson = safeGetJsonWithHeaders("/wefeed-mobile-bff/subject-api/get?subjectId=$sid", isDetails = true)?.first
+            val sObj = detailsJson?.obj?.get("data")?.obj?.let { it["subject"]?.obj ?: it }
+            val dp = sObj?.get("detailPath")?.str
+                ?: sObj?.get("detailUrl")?.str?.substringAfterLast("/")?.substringBefore("?")
+            if (!dp.isNullOrBlank()) {
+                detailPathCache[sid] = dp
+                return dp
+            }
+        } catch (_: Exception) {}
+
+        return ""
+    }
 
     private suspend fun fetchVideosForSubject(sid: String, lang: String, se: String, ep: String, detailPath: String = ""): List<Video> {
         val enableDash = preferences.getBoolean(PREF_ENABLE_DASH_KEY, PREF_ENABLE_DASH_DEFAULT)
@@ -869,20 +1032,19 @@ class MovieBox : Source() {
         var activeDetailPath = detailPath.trim()
 
         if (activeDetailPath.isBlank()) {
-            val detailsJson = safeGetJsonWithHeaders("/wefeed-mobile-bff/subject-api/get?subjectId=$sid", isDetails = true)?.first
-            val sObj = detailsJson?.obj?.get("data")?.obj?.let { it["subject"]?.obj ?: it }
-            activeDetailPath = sObj?.get("detailPath")?.str
-                ?: sObj?.get("detailUrl")?.str?.substringAfterLast("/")?.substringBefore("?")
-                ?: ""
+            activeDetailPath = getDetailPathForSubject(sid)
         }
+
+        val captionCache = HashMap<String, List<Track>>()
 
         // 1. Try web/H5 play endpoint (matches CNCVerse MovieBoxProviderIN)
         if (activeDetailPath.isNotBlank()) {
             val subDomain = "https://movie-box.co"
             val mbUrl = "$subDomain/wefeed-h5api-bff/subject/play?subjectId=$sid&se=$se&ep=$ep&detailPath=$activeDetailPath&streamSignType=1&supportCodecs%5Bhevc%5D=1&supportCodecs%5Bh264%5D=1"
-            val token = getCachedToken()
-            val mbHeaders = Headers.Builder()
-                .add("User-Agent", "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Mobile Safari/537.36")
+            val token = bearerToken?.takeIf { isTokenValid(it) }
+                ?: preferences.getString("moviebox_bearer_token", null)?.takeIf { isTokenValid(it) }
+                ?: ""
+            val mbHeaders = super.headersBuilder()
                 .add("Origin", subDomain)
                 .add("Referer", "$subDomain/movies/$activeDetailPath?id=$sid&type=/movie/detail&detailSe=&detailEp=&lang=en")
                 .add("Accept", "application/json")
@@ -906,6 +1068,8 @@ class MovieBox : Source() {
                         val streams = dataObj?.get("streams")?.arr
                         val dash = dataObj?.get("dash")?.arr
 
+                        val langSuffix = getLangSuffix(lang)
+
                         // MP4 progressive streams
                         streams?.forEach { streamEl ->
                             val s = streamEl.obj ?: return@forEach
@@ -915,17 +1079,20 @@ class MovieBox : Source() {
                             val streamId = s["id"]?.str ?: ""
                             val headers = Headers.Builder()
                                 .add("Referer", "https://movie-box.co/")
-                                .add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36")
+                                .add("User-Agent", movieboxAppUa)
                                 .build()
 
                             val subTracks = mutableListOf<Track>()
                             if (streamId.isNotBlank()) {
-                                subTracks.addAll(fetchExternalCaptions(sid, streamId, se, ep, s["resourceId"]?.str))
+                                val resId = s["resourceId"]?.str
+                                val capKey = "$streamId|${resId.orEmpty()}"
+                                val cachedCaps = captionCache[capKey] ?: fetchExternalCaptions(sid, streamId, se, ep, resId).also {
+                                    captionCache[capKey] = it
+                                }
+                                subTracks.addAll(cachedCaps)
                             }
                             val distinctSubs = subTracks.distinctBy { it.url }
 
-                            val langTag = lang.replace("dub", "").replace("dubbed", "").trim()
-                            val langSuffix = if (langTag.isNotBlank() && !langTag.equals("original", ignoreCase = true)) " - $langTag" else ""
                             res.split(",").forEach { r ->
                                 val cleanRes = r.trim()
                                 val resInt = cleanRes.toIntOrNull()
@@ -955,7 +1122,7 @@ class MovieBox : Source() {
                                 val headers = Headers.Builder()
                                     .add("Origin", subDomain)
                                     .add("Referer", "$subDomain/movies/$activeDetailPath?id=$sid&type=/movie/detail&detailSe=&detailEp=&lang=en")
-                                    .add("User-Agent", "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Mobile Safari/537.36")
+                                    .add("User-Agent", movieboxAppUa)
                                     .apply {
                                         if (!signCookie.isNullOrBlank()) {
                                             add(signHeaderKey, signCookie)
@@ -966,12 +1133,15 @@ class MovieBox : Source() {
 
                                 val subTracks = mutableListOf<Track>()
                                 if (streamId.isNotBlank()) {
-                                    subTracks.addAll(fetchExternalCaptions(sid, streamId, se, ep, d["resourceId"]?.str))
+                                    val resId = d["resourceId"]?.str
+                                    val capKey = "$streamId|${resId.orEmpty()}"
+                                    val cachedCaps = captionCache[capKey] ?: fetchExternalCaptions(sid, streamId, se, ep, resId).also {
+                                        captionCache[capKey] = it
+                                    }
+                                    subTracks.addAll(cachedCaps)
                                 }
                                 val distinctSubs = subTracks.distinctBy { it.url }
 
-                                val langTag = lang.replace("dub", "").replace("dubbed", "").trim()
-                                val langSuffix = if (langTag.isNotBlank() && !langTag.equals("original", ignoreCase = true)) " - $langTag" else ""
                                 res.split(",").forEach { r ->
                                     val cleanRes = r.trim()
                                     val resInt = cleanRes.toIntOrNull()
@@ -1017,7 +1187,7 @@ class MovieBox : Source() {
             val res = obj["resolutions"]?.str ?: "Auto"
             val streamId = obj["id"]?.str ?: ""
             val headers = Headers.Builder()
-                .add("User-Agent", MOVIEBOX_APP_UA)
+                .add("User-Agent", movieboxAppUa)
                 .add("Referer", "https://moviebox.ph/")
                 .apply { if (!cleanCookie.isNullOrBlank()) add("Cookie", cleanCookie) }
                 .build()
@@ -1027,15 +1197,19 @@ class MovieBox : Source() {
             subtitleTracks.addAll(parseCaptionTracks(obj))
             if (streamId.isNotBlank()) {
                 val dataResourceId = dataObj?.get("resourceId")?.str
-                subtitleTracks.addAll(fetchExternalCaptions(sid, streamId, se, ep, obj["resourceId"]?.str ?: dataResourceId))
+                val resId = obj["resourceId"]?.str ?: dataResourceId
+                val capKey = "$streamId|${resId.orEmpty()}"
+                val cachedCaps = captionCache[capKey] ?: fetchExternalCaptions(sid, streamId, se, ep, resId).also {
+                    captionCache[capKey] = it
+                }
+                subtitleTracks.addAll(cachedCaps)
             }
             val distinctSubs = subtitleTracks.distinctBy { it.url }
 
             val isDash = resolvedUrl.endsWith(".mpd") || resolvedUrl.contains("/dash/")
             if (isDash && !enableDash) return@forEach
             val formatTag = if (isDash) "DASH" else "MP4"
-            val langTag = lang.replace("dub", "").replace("dubbed", "").trim()
-            val langSuffix = if (langTag.isNotBlank() && !langTag.equals("original", ignoreCase = true)) " - $langTag" else ""
+            val langSuffix = getLangSuffix(lang)
             res.split(",").forEach { r ->
                 val cleanRes = r.trim()
                 val resInt = cleanRes.toIntOrNull()
@@ -1066,11 +1240,10 @@ class MovieBox : Source() {
         val detectors = dataObj?.get("resourceDetectors")?.arr ?: return emptyList()
 
         val videos = mutableListOf<Video>()
-        val langTag = lang.replace("dub", "").replace("dubbed", "").trim()
-        val langSuffix = if (langTag.isNotBlank() && !langTag.equals("original", ignoreCase = true)) " - $langTag" else ""
+        val langSuffix = getLangSuffix(lang)
 
         val fallbackHeaders = Headers.Builder()
-            .add("User-Agent", MOVIEBOX_APP_UA)
+            .add("User-Agent", movieboxAppUa)
             .add("Referer", "https://moviebox.ph/")
             .build()
 
@@ -1129,22 +1302,36 @@ class MovieBox : Source() {
     }
 
     private suspend fun fetchExternalCaptions(sid: String, streamId: String, se: String, ep: String, resourceId: String?): List<Track> = coroutineScope {
-        val paths = mutableListOf(
-            "/wefeed-mobile-bff/subject-api/get-stream-captions?subjectId=$sid&streamId=$streamId",
-        )
-        if (!resourceId.isNullOrBlank()) {
-            paths.add("/wefeed-mobile-bff/subject-api/get-ext-captions?subjectId=$sid&resourceId=$resourceId&episode=$ep")
-            paths.add("/wefeed-mobile-bff/subject-api/get-ext-captions?subjectId=$sid&resourceId=$resourceId&se=$se&ep=$ep")
+        val streamCapPath = "/wefeed-mobile-bff/subject-api/get-stream-captions?subjectId=$sid&streamId=$streamId"
+        if (resourceId.isNullOrBlank()) {
+            return@coroutineScope runCatching {
+                safeGetJsonWithHeaders(streamCapPath, isPlayback = true)?.first?.obj?.get("data")?.obj
+            }.getOrNull()?.let { parseCaptionTracks(it) } ?: emptyList()
         }
-        paths.add("/wefeed-mobile-bff/subject-api/get-ext-captions?subjectId=$sid&streamId=$streamId&episode=$ep")
-        val results = paths.map { path ->
-            async(Dispatchers.IO) {
-                runCatching {
+
+        val paths = listOf(
+            streamCapPath,
+            "/wefeed-mobile-bff/subject-api/get-ext-captions?subjectId=$sid&resourceId=$resourceId&episode=$ep",
+            "/wefeed-mobile-bff/subject-api/get-ext-captions?subjectId=$sid&resourceId=$resourceId&se=$se&ep=$ep",
+        )
+        val winner = CompletableDeferred<List<Track>>()
+        val jobs = paths.map { path ->
+            launch(Dispatchers.IO) {
+                val tracks = runCatching {
                     safeGetJsonWithHeaders(path, isPlayback = true)?.first?.obj?.get("data")?.obj
                 }.getOrNull()?.let { parseCaptionTracks(it) } ?: emptyList()
+                if (tracks.isNotEmpty()) {
+                    winner.complete(tracks)
+                }
             }
-        }.awaitAll()
-        results.firstOrNull { it.isNotEmpty() } ?: emptyList()
+        }
+        launch {
+            jobs.forEach { it.join() }
+            winner.complete(emptyList())
+        }
+        val result = winner.await()
+        jobs.forEach { it.cancel() }
+        result
     }
 
     private val blockedKeywords = listOf(
@@ -1213,13 +1400,50 @@ class MovieBox : Source() {
         }
     }
 
+    /**
+     * Checks whether a subject language tag or video title matches a preference value,
+     * handling case differences and common aliases (e.g. "ptbr" <-> "Portuguese", "Bangla" <-> "Bengali").
+     */
+    private fun matchesLanguage(text: String, prefValue: String): Boolean {
+        if (prefValue.isBlank()) return false
+        return when {
+            prefValue.contains("original", ignoreCase = true) ->
+                text.contains("original", ignoreCase = true)
+
+            prefValue.equals("ptbr", ignoreCase = true) || prefValue.contains("portuguese", ignoreCase = true) ->
+                text.contains("portuguese", ignoreCase = true) ||
+                    text.contains("português", ignoreCase = true) ||
+                    text.contains("ptbr", ignoreCase = true) ||
+                    text.contains("pt-br", ignoreCase = true)
+
+            prefValue.equals("Bangla", ignoreCase = true) || prefValue.equals("Bengali", ignoreCase = true) ->
+                text.contains("bangla", ignoreCase = true) || text.contains("bengali", ignoreCase = true)
+
+            prefValue.equals("SpanishLatam", ignoreCase = true) ->
+                text.contains("spanishlatam", ignoreCase = true) ||
+                    text.contains("spanish (latam)", ignoreCase = true) ||
+                    text.contains("latin spanish", ignoreCase = true) ||
+                    text.contains("latam", ignoreCase = true)
+
+            prefValue.equals("Indonesian", ignoreCase = true) ->
+                text.contains("indonesian", ignoreCase = true) || text.contains("indonesia", ignoreCase = true)
+
+            prefValue.equals("Tagalog", ignoreCase = true) ->
+                text.contains("tagalog", ignoreCase = true) || text.contains("filipino", ignoreCase = true)
+
+            else -> text.contains(prefValue, ignoreCase = true)
+        }
+    }
+
     override fun List<Video>.sortVideos(): List<Video> {
         val quality = preferences.getString(PREF_QUALITY_KEY, PREF_QUALITY_DEFAULT) ?: PREF_QUALITY_DEFAULT
         val audio = preferences.getString(PREF_AUDIO_KEY, PREF_AUDIO_DEFAULT) ?: PREF_AUDIO_DEFAULT
         return this.sortedWith(
-            compareByDescending<Video> { it.videoTitle.contains("MP4", ignoreCase = true) }
-                .thenByDescending { it.videoTitle.contains(audio, ignoreCase = true) }
-                .thenByDescending { it.videoTitle.contains(quality, ignoreCase = true) },
+            compareByDescending<Video> { matchesLanguage(it.videoTitle, audio) }
+                .thenByDescending { it.videoTitle.contains("Original", ignoreCase = true) }
+                .thenByDescending { it.videoTitle.contains("MP4", ignoreCase = true) }
+                .thenByDescending { it.videoTitle.contains(quality, ignoreCase = true) }
+                .thenByDescending { it.resolution ?: 0 },
         )
     }
 
@@ -1272,8 +1496,6 @@ class MovieBox : Source() {
             setDefaultValue(PREF_THUMBNAILS_DEFAULT)
         }.also { screen.addPreference(it) }
     }
-    override fun latestUpdatesRequest(page: Int): Request = throw Exception("Not used")
-    override fun latestUpdatesParse(response: Response): AnimesPage = throw Exception("Not used")
     override fun getFilterList(): AnimeFilterList = AnimeFilterList(
         SortFilter(),
         TypeFilter(),
@@ -1401,29 +1623,21 @@ class MovieBox : Source() {
         private const val PREF_HOST_DEFAULT = "https://api3.aoneroom.com"
         private val PREF_HOST_ENTRIES = arrayOf(
             "api3.aoneroom.com (Recommended)",
-            "api6.aoneroom.com",
-            "api5.aoneroom.com",
-            "api4.aoneroom.com",
-            "api7.aoneroom.com",
             "api4sg.aoneroom.com",
+            "api6.aoneroom.com",
+            "api4.aoneroom.com",
+            "netfilm.world",
             "apig.inmoviebox.com (slow CDN)",
             "api.inmoviebox.com (slow CDN)",
-            "api-in.inmoviebox.com (slow CDN)",
-            "netfilm.world",
-            "h5-api.aoneroom.com",
         )
         private val PREF_HOST_VALUES = arrayOf(
             "https://api3.aoneroom.com",
-            "https://api6.aoneroom.com",
-            "https://api5.aoneroom.com",
-            "https://api4.aoneroom.com",
-            "https://api7.aoneroom.com",
             "https://api4sg.aoneroom.com",
+            "https://api6.aoneroom.com",
+            "https://api4.aoneroom.com",
+            "https://netfilm.world",
             "https://apig.inmoviebox.com",
             "https://api.inmoviebox.com",
-            "https://api-in.inmoviebox.com",
-            "https://netfilm.world",
-            "https://h5-api.aoneroom.com",
         )
 
         private const val PREF_QUALITY_KEY = "preferred_quality"
@@ -1435,8 +1649,52 @@ class MovieBox : Source() {
         private const val PREF_AUDIO_KEY = "preferred_audio"
         private const val PREF_AUDIO_TITLE = "Preferred Audio (Dub/Sub)"
         private const val PREF_AUDIO_DEFAULT = "English"
-        private val PREF_AUDIO_ENTRIES = arrayOf("English", "Original", "Original Audio", "Japanese", "Hindi", "Telugu", "Tamil", "Portuguese (Brazil)", "Tagalog")
-        private val PREF_AUDIO_VALUES = arrayOf("English", "Original", "Original Audio", "Japanese", "Hindi", "Telugu", "Tamil", "ptbr", "Tagalog")
+        private val PREF_AUDIO_ENTRIES = arrayOf(
+            "English",
+            "Original",
+            "Original Audio",
+            "Japanese",
+            "Hindi",
+            "Bangla",
+            "Urdu",
+            "Tamil",
+            "Telugu",
+            "Punjabi",
+            "Malayalam",
+            "Kannada",
+            "Arabic",
+            "French",
+            "Spanish",
+            "Spanish (Latam)",
+            "Portuguese (Brazil)",
+            "Indonesian",
+            "Russian",
+            "Tagalog",
+            "Korean",
+        )
+        private val PREF_AUDIO_VALUES = arrayOf(
+            "English",
+            "Original",
+            "Original Audio",
+            "Japanese",
+            "Hindi",
+            "Bangla",
+            "Urdu",
+            "Tamil",
+            "Telugu",
+            "Punjabi",
+            "Malayalam",
+            "Kannada",
+            "Arabic",
+            "French",
+            "Spanish",
+            "SpanishLatam",
+            "ptbr",
+            "Indonesian",
+            "Russian",
+            "Tagalog",
+            "Korean",
+        )
 
         private const val PREF_AUDIO_EXCLUDE_KEY = "pref_audio_exclude"
         private const val PREF_AUDIO_EXCLUDE_TITLE = "Excluded Audio Languages"
