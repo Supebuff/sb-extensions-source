@@ -22,7 +22,7 @@ class LibraryPlugin : Plugin<Project> {
         }
 
         android {
-            namespace = "aniyomi.lib.${project.name}"
+            namespace = "aniyomi.lib.${project.name.replace("-", "")}"
 
             sourceSets {
                 named("main") {
