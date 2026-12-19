@@ -26,4 +26,5 @@ dependencies {
     testImplementation(libs.bundles.common)
     testImplementation(project(":extensions-lib"))
     testImplementation(libs.junit)
+    testImplementation(libs.kotlin.test.junit)
 }

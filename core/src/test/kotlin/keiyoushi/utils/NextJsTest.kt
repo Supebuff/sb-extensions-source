@@ -116,7 +116,15 @@ class NextJsTest {
             <html><body>
             <script>self.__next_f.push([1,"25:T$hexLen,"])</script>
             <script>self.__next_f.push([1,"$secret"])</script>
-            <script>self.__next_f.push([1,"23:[\"$\",\"\$L24\",null,{\"sealed\":\"$25\"}]\n"])</script>
+            <script>self.__next_f.push([1,"23:[\"$\",\"${'\",null,{\"sealed\":\"$25\"}]\n"])</script>
+            </body></html>
+        """.trimIndent()
+        val parsed = Jsoup.parse(html).extractNextJs<SplitPayload>()
+        assertNotNull(parsed)
+        assertEquals(secret, parsed!!.sealed)
+    }
+}
+}L24\",null,{\"sealed\":\"$25\"}]\n"])</script>
             </body></html>
         """.trimIndent()
         val parsed = Jsoup.parse(html).extractNextJs<SplitPayload>()
