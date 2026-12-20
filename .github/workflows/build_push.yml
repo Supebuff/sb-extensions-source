@@ -61,7 +61,7 @@ jobs:
         id: plan
         env:
           BUILD_SCOPE: ${{ inputs.scope || 'changed' }}
-          BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before || 'origin/upstream' }}
+          BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before }}
           IS_PR_CHECK: 'true'
           CI_CHUNK_SIZE: '18'
           CI_MAX_RUNNERS: '4'
