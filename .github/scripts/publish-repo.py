@@ -179,7 +179,7 @@ def main():
     parser.add_argument('--aapt', required=True, type=Path)
     parser.add_argument('--apksigner', required=True, type=Path)
     parser.add_argument('--repository', required=True)
-    parser.add_argument('--upstream', default='origin/upstream')
+    parser.add_argument('--upstream', help='Override the pinned upstream for local verification')
     parser.add_argument('--fingerprint', type=Path, default=Path('.github/signing-certificate.sha256'))
     args = parser.parse_args()
     if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', args.repository):

@@ -232,6 +232,27 @@ class MatrixTests(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             ci.plan("changed", "missing-ref", self.upstream)
 
+    def test_default_scope_excludes_extensions_imported_since_old_upstream(self):
+        # Simulate the upstream side gaining an extension after the old baseline.
+        ci.git("checkout", "--detach", self.upstream)
+        self.write("src/en/new_upstream/build.gradle")
+        self.commit()
+        imported_upstream = ci.git("rev-parse", "HEAD")
+        ci.git("checkout", "--detach", self.base)
+        ci.git("-c", "user.name=CI Test", "-c", "user.email=ci@example.invalid",
+               "merge", "--no-edit", imported_upstream)
+        self.assertIn(":src:en:new_upstream", ci.added_modules(self.upstream))
+        with patch.object(ci, "UPSTREAM_BASELINE", imported_upstream):
+            self.assertEqual(ci.added_modules(), {":src:zh:mugua"})
+            self.assertEqual(ci.plan("added", "")["chunk"][0]["modules"],
+                             [":src:zh:mugua:assembleDebug"])
+
+    def test_default_scope_rejects_upstream_outside_checked_out_history(self):
+        ci.git("checkout", "--detach", self.upstream)
+        with patch.object(ci, "UPSTREAM_BASELINE", self.base):
+            with self.assertRaises(subprocess.CalledProcessError):
+                ci.added_modules()
+
     def test_missing_upstream_fails_instead_of_building_everything(self):
         with self.assertRaises(subprocess.CalledProcessError):
             ci.plan("added", "", "missing-upstream")

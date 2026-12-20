@@ -1,11 +1,10 @@
 package eu.kanade.tachiyomi.animeextension.all.animex
 
-import android.app.Application
-import android.content.SharedPreferences
 import android.net.Uri
 import androidx.preference.ListPreference
 import androidx.preference.MultiSelectListPreference
 import androidx.preference.PreferenceScreen
+import eu.kanade.tachiyomi.animeextension.all.animex.hosts.BaseAnmxResolver
 import eu.kanade.tachiyomi.animeextension.all.animex.hosts.HostResolver
 import eu.kanade.tachiyomi.animeextension.all.animex.hosts.KotoHostResolver
 import eu.kanade.tachiyomi.animeextension.all.animex.hosts.LoliResolver
@@ -13,6 +12,7 @@ import eu.kanade.tachiyomi.animeextension.all.animex.hosts.NeroResolver
 import eu.kanade.tachiyomi.animeextension.all.animex.hosts.SoraResolver
 import eu.kanade.tachiyomi.animeextension.all.animex.hosts.VidcloudHostResolver
 import eu.kanade.tachiyomi.animeextension.all.animex.hosts.YukiResolver
+import eu.kanade.tachiyomi.animeextension.all.animex.hosts.ZenResolver
 import eu.kanade.tachiyomi.animeextension.all.animex.hosts.ZunaResolver
 import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
@@ -23,39 +23,44 @@ import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.network.POST
-import extensions.utils.Source
+import keiyoushi.annotation.Source
+import keiyoushi.network.get
+import keiyoushi.source.AniSource
+import keiyoushi.source.model.Related
+import keiyoushi.source.model.SAnimeUpdate
+import keiyoushi.source.model.VideoThumbnails
+import keiyoushi.utils.getPreferencesLazy
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import okhttp3.Headers
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
-import uy.kohesive.injekt.Injekt
-import uy.kohesive.injekt.api.get
 
-class Animex : Source() {
+@Source
+abstract class Animex :
+    AniSource(),
+    ConfigurableAnimeSource {
 
-    override val name = "Animex"
-    override val baseUrl = "https://animex.one"
-    override val lang = "all"
     override val supportsLatest = true
-    override val id: Long = 7391826450193847201L
 
-    override val json: Json by lazy {
+    private val preferences by getPreferencesLazy()
+
+    private val json: Json by lazy {
         Json {
             ignoreUnknownKeys = true
             coerceInputValues = true
         }
     }
 
-    override val client: OkHttpClient = network.client.newBuilder()
-        .addNetworkInterceptor(AnimexInterceptor(network.client.cookieJar))
-        .build()
+    override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder = addNetworkInterceptor(AnimexInterceptor(network.client.cookieJar))
 
     private val proxy: AnimexProxy by lazy { AnimexProxy(client, json) }
 
@@ -65,6 +70,7 @@ class Animex : Source() {
         ZunaResolver,
         LoliResolver,
         SoraResolver,
+        ZenResolver,
         VidcloudHostResolver,
         KotoHostResolver,
     ).associateBy { it.id.lowercase() }
@@ -87,7 +93,11 @@ class Animex : Source() {
 
     // ============================== POPULAR / LATEST ==============================
 
-    override fun popularAnimeRequest(page: Int): Request {
+    override suspend fun getPopularAnime(page: Int): AnimesPage = withContext(Dispatchers.IO) {
+        client.newCall(buildPopularAnimeRequest(page)).execute().use(::parseCatalogResponse)
+    }
+
+    private fun buildPopularAnimeRequest(page: Int): Request {
         val queryBody = GraphQLRequest(
             query = """
                 query CatalogAnime(${'$'}filter: AnimeCatalogFilterInput, ${'$'}sort: [AnimeSortInput!], ${'$'}limit: Int, ${'$'}offset: Int) {
@@ -124,9 +134,11 @@ class Animex : Source() {
         return POST("https://graphql.animex.one/graphql", headers, body)
     }
 
-    override fun popularAnimeParse(response: Response): AnimesPage = searchAnimeParse(response)
+    override suspend fun getLatestUpdates(page: Int): AnimesPage = withContext(Dispatchers.IO) {
+        client.newCall(buildLatestUpdatesRequest(page)).execute().use(::parseCatalogResponse)
+    }
 
-    override fun latestUpdatesRequest(page: Int): Request {
+    private fun buildLatestUpdatesRequest(page: Int): Request {
         val queryBody = GraphQLRequest(
             query = """
                 query CatalogAnime(${'$'}filter: AnimeCatalogFilterInput, ${'$'}sort: [AnimeSortInput!], ${'$'}limit: Int, ${'$'}offset: Int) {
@@ -163,11 +175,13 @@ class Animex : Source() {
         return POST("https://graphql.animex.one/graphql", headers, body)
     }
 
-    override fun latestUpdatesParse(response: Response): AnimesPage = searchAnimeParse(response)
-
     // ============================== SEARCH / DISCOVERY ==============================
 
-    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
+    override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage = withContext(Dispatchers.IO) {
+        client.newCall(buildSearchAnimeRequest(page, query, filters)).execute().use(::parseCatalogResponse)
+    }
+
+    private fun buildSearchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
         var selectedSort = listOf(AnimeSortInput("POPULARITY", "DESC"))
         var selectedGenres: List<String>? = null
         var selectedFormats: List<String>? = null
@@ -269,7 +283,7 @@ class Animex : Source() {
         return POST("https://graphql.animex.one/graphql", headers, body)
     }
 
-    override fun searchAnimeParse(response: Response): AnimesPage {
+    private fun parseCatalogResponse(response: Response): AnimesPage {
         val responseBody = response.body.string()
         val result = json.decodeFromString<CatalogAnimeResponse>(responseBody)
         val animeList = result.data?.catalogAnime?.items?.map { item ->
@@ -285,52 +299,75 @@ class Animex : Source() {
         return AnimesPage(animeList, animeList.size >= 30)
     }
 
-    // ============================== ANIME DETAILS ==============================
+    // ============================== ANIME DETAILS & EPISODES ==============================
 
-    override fun animeDetailsRequest(anime: SAnime): Request {
-        val fullUrl = when {
-            anime.url.startsWith("http://") || anime.url.startsWith("https://") -> anime.url
-            anime.url.startsWith("/") -> "$baseUrl${anime.url}"
-            else -> "$baseUrl/${anime.url}"
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate = withContext(Dispatchers.IO) {
+        if (!fetchDetails && !fetchEpisodes) {
+            return@withContext SAnimeUpdate(anime, episodes)
         }
-        return GET(fullUrl, headers)
-    }
 
-    override suspend fun getAnimeDetails(anime: SAnime): SAnime = withContext(Dispatchers.IO) {
-        val anilistId = anime.url.substringAfter("/anime/").substringBefore("?").trimEnd('/').substringAfterLast("-").toIntOrNull()
-            ?: anime.url.split("/").getOrNull(2)?.toIntOrNull()
-            ?: throw Exception("Invalid anime URL: ${anime.url}")
+        val detailsDeferred = if (fetchDetails) {
+            async {
+                val anilistId = anime.url.substringAfter("/anime/").substringBefore("?").trimEnd('/').substringAfterLast("-").toIntOrNull()
+                    ?: anime.url.split("/").getOrNull(2)?.toIntOrNull()
+                    ?: throw Exception("Invalid anime URL: ${anime.url}")
 
-        val queryBody = GraphQLRequest(
-            query = """
-                query GetAnime(${'$'}anilistId: Int) {
-                  anime(anilistId: ${'$'}anilistId) {
-                    id
-                    anilistId
-                    malId
-                    titleRomaji
-                    titleEnglish
-                    description
-                    coverImage
-                    bannerImage
-                    status
-                    format
-                    genres
-                    averageScore
-                    seasonYear
-                    season
-                  }
-                }
-            """.trimIndent(),
-            variables = GraphQLVariables(anilistId = anilistId),
+                val queryBody = GraphQLRequest(
+                    query = """
+                        query GetAnime(${'$'}anilistId: Int) {
+                          anime(anilistId: ${'$'}anilistId) {
+                            id
+                            anilistId
+                            malId
+                            titleRomaji
+                            titleEnglish
+                            description
+                            coverImage
+                            bannerImage
+                            status
+                            format
+                            genres
+                            averageScore
+                            seasonYear
+                            season
+                          }
+                        }
+                    """.trimIndent(),
+                    variables = GraphQLVariables(anilistId = anilistId),
+                )
+                val body = json.encodeToString(queryBody).toRequestBody("application/json; charset=utf-8".toMediaType())
+                val request = POST("https://graphql.animex.one/graphql", headers, body)
+                client.newCall(request).execute().use { parseAnimeDetailsResponse(it) }
+            }
+        } else {
+            null
+        }
+
+        val episodesDeferred = if (fetchEpisodes) {
+            async {
+                val resolvedSlug = extractSlug(anime.url)
+                    ?: resolveSlugFromAnilistId(anime.url)
+                    ?: throw Exception("Could not resolve slug for URL: ${anime.url}")
+
+                val episodesRequest = GET("https://pp.animex.one/rest/api/episodes?id=$resolvedSlug", headers)
+                client.newCall(episodesRequest).execute().use { episodeListParseWithSlug(it, resolvedSlug, anime) }
+            }
+        } else {
+            null
+        }
+
+        SAnimeUpdate(
+            anime = detailsDeferred?.await() ?: anime,
+            episodes = episodesDeferred?.await() ?: episodes,
         )
-        val body = json.encodeToString(queryBody).toRequestBody("application/json; charset=utf-8".toMediaType())
-        val request = POST("https://graphql.animex.one/graphql", headers, body)
-        val response = client.newCall(request).execute()
-        animeDetailsParse(response)
     }
 
-    override fun animeDetailsParse(response: Response): SAnime {
+    private fun parseAnimeDetailsResponse(response: Response): SAnime {
         val responseBody = response.body.string()
         val result = json.decodeFromString<GetAnimeResponse>(responseBody)
         val anime = result.data?.anime ?: throw Exception("Anime not found")
@@ -354,23 +391,60 @@ class Animex : Source() {
         }
     }
 
-    // ============================== EPISODE LIST ==============================
+    // ============================== RELATED ANIME ==============================
 
-    override fun episodeListRequest(anime: SAnime): Request {
-        val slug = extractSlug(anime.url)
-            ?: throw Exception("Could not extract slug from URL: ${anime.url}")
-        return GET("https://pp.animex.one/rest/api/episodes?id=$slug", headers)
+    override val hasRelatedAnime = true
+    override val relatedAnimeBySearch = false
+
+    override suspend fun fetchRelatedAnime(anime: SAnime): List<Related> = withContext(Dispatchers.IO) {
+        val anilistId = anime.url.substringAfter("/anime/").substringBefore("?").trimEnd('/').substringAfterLast("-").toIntOrNull()
+            ?: anime.url.split("/").getOrNull(2)?.toIntOrNull()
+            ?: throw Exception("Invalid anime URL: ${anime.url}")
+
+        val queryBody = GraphQLRequest(
+            query = """
+                query GetAnimeRelations(${'$'}anilistId: Int) {
+                  anime(anilistId: ${'$'}anilistId) {
+                    relations {
+                      animeId
+                      anilistId
+                      title
+                      titleEnglish
+                      titleRomaji
+                      relationType
+                      coverImage
+                      image
+                    }
+                  }
+                }
+            """.trimIndent(),
+            variables = GraphQLVariables(anilistId = anilistId),
+        )
+        val body = json.encodeToString(queryBody).toRequestBody("application/json; charset=utf-8".toMediaType())
+        val request = POST("https://graphql.animex.one/graphql", headers, body)
+        val result = client.newCall(request).execute().use { response ->
+            json.decodeFromString<GetAnimeRelationsResponse>(response.body.string())
+        }
+        val relations = result.data?.anime?.relations ?: return@withContext emptyList()
+        relations
+            .filter { !it.animeId.isNullOrBlank() && it.anilistId > 0 }
+            .distinctBy { it.anilistId }
+            .groupBy { it.relationType?.takeIf { t -> t.isNotBlank() } ?: "Related" }
+            .map { (type, rels) ->
+                val animes = rels.map { rel ->
+                    val id = rel.animeId!!
+                    val titleSlug = id.substringBeforeLast("-")
+                    SAnime.create().apply {
+                        url = "/anime/$titleSlug-${rel.anilistId}?id=$id"
+                        title = rel.titleEnglish ?: rel.titleRomaji ?: rel.title ?: "Unknown Title"
+                        thumbnail_url = rel.coverImage?.extraLarge ?: rel.image
+                    }
+                }
+                Related(type, animes)
+            }
     }
 
-    override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> {
-        val resolvedSlug = extractSlug(anime.url)
-            ?: resolveSlugFromAnilistId(anime.url)
-            ?: throw Exception("Could not resolve slug for URL: ${anime.url}")
-
-        val episodesRequest = GET("https://pp.animex.one/rest/api/episodes?id=$resolvedSlug", headers)
-        val response = client.newCall(episodesRequest).execute()
-        return episodeListParseWithSlug(response, resolvedSlug, anime)
-    }
+    // ============================== EPISODE HELPERS ==============================
 
     private fun extractSlug(url: String): String? = when {
         url.contains("?id=") -> url.substringAfter("?id=").substringBefore("&")
@@ -408,46 +482,36 @@ class Animex : Source() {
         }
     }
 
-    override fun episodeListParse(response: Response): List<SEpisode> {
-        val slug = response.request.url.queryParameter("id")
-            ?: throw Exception("Could not extract slug from request URL: ${response.request.url}")
-        return episodeListParseWithSlug(response, slug)
-    }
-
     private fun episodeListParseWithSlug(response: Response, slug: String, anime: SAnime? = null): List<SEpisode> {
         if (!response.isSuccessful) {
             response.close()
             return emptyList()
         }
-        val responseBody = response.body.string()
-        val restEpisodes = json.decodeFromString<List<RestEpisode>>(responseBody)
+        val restEpisodes = json.decodeFromString<List<RestEpisode>>(response.body.string())
 
-        val animeUrl = anime?.url
-        val animePath = animeUrl?.substringAfter("/anime/")?.substringBefore("?")
+        val animePath = anime?.url?.substringAfter("/anime/")?.substringBefore("?")
         val titleSlug = animePath?.substringBeforeLast("-") ?: slug.substringBeforeLast("-")
         val anilistId = animePath?.substringAfterLast("-") ?: ""
 
-        val episodes = restEpisodes.map { episode ->
+        return restEpisodes.map { episode ->
             val num = episode.number ?: 0f
             SEpisode.create().apply {
                 val numStr = if (num % 1f == 0f) num.toInt().toString() else num.toString()
                 name = "Episode $numStr${episode.titles?.en?.let { ": $it" } ?: ""}"
                 episode_number = num
+                preview_url = episode.img?.takeIf { it.isNotBlank() }
+                summary = episode.description?.takeIf { it.isNotBlank() }
+                fillermark = episode.isFiller == true
                 url = if (anilistId.isNotEmpty()) {
                     "/watch/$titleSlug-$anilistId-episode-$numStr?id=$slug"
                 } else {
                     "/watch/$slug/$numStr"
                 }
             }
-        }
-        return episodes.sortedByDescending { it.episode_number }
+        }.sortedByDescending { it.episode_number }
     }
 
     // ============================== 2-TIER HOSTER LIST ==============================
-
-    override fun videoListRequest(episode: SEpisode): Request = throw Exception("Not used")
-
-    override fun videoListParse(response: Response): List<Video> = throw Exception("Not used")
 
     private class ServerHolder(
         val id: String,
@@ -457,7 +521,7 @@ class Animex : Source() {
         var hasDub: Boolean = false,
     )
 
-    override suspend fun getHosterList(episode: SEpisode): List<Hoster> {
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> = withContext(Dispatchers.IO) {
         val url = episode.url
         val slug = extractSlug(url)
             ?: url.split("/").getOrNull(2)
@@ -506,6 +570,10 @@ class Animex : Source() {
         } catch (_: Exception) {}
 
         // Add external web hosters if not disabled
+        if ("zen" !in disabledServers) {
+            val holder = serverMap.getOrPut("zen") { ServerHolder("zen", "ZEN") }
+            holder.hasSub = true
+        }
         if ("vidcloud" !in disabledServers) {
             val holder = serverMap.getOrPut("vidcloud") { ServerHolder("vidcloud", "ZORO (VIDCLOUD)") }
             holder.hasSub = true
@@ -514,11 +582,12 @@ class Animex : Source() {
         if ("koto" !in disabledServers) {
             val holder = serverMap.getOrPut("koto") { ServerHolder("koto", "KOTO") }
             holder.hasSub = true
+            holder.hasDub = true
         }
 
         // Fallback default hosters if upstream servers API failed completely
         if (serverMap.isEmpty()) {
-            listOf("nero", "yuki", "zuna", "loli").forEach { pid ->
+            listOf("nero", "yuki", "zuna").forEach { pid ->
                 val holder = serverMap.getOrPut(pid) { ServerHolder(pid, pid.uppercase()) }
                 holder.hasSub = true
                 if (pid in listOf("nero", "yuki")) holder.hasDub = true
@@ -546,7 +615,7 @@ class Animex : Source() {
         }
 
         // 2-Tier Hoster priority sorting: preferred server first, then server offering preferred audio type
-        return hosterList.sortedWith(
+        hosterList.sortedWith(
             compareByDescending<Hoster> { it.hosterName.contains(preferredServer, ignoreCase = true) }
                 .thenByDescending {
                     when (preferredType) {
@@ -559,7 +628,7 @@ class Animex : Source() {
 
     // ============================== VIDEO LIST (DISPATCH TO RESOLVERS) ==============================
 
-    override suspend fun getVideoList(hoster: Hoster): List<Video> = withContext(Dispatchers.IO) {
+    override suspend fun fetchVideoList(hoster: Hoster): List<Video> = withContext(Dispatchers.IO) {
         val url = hoster.hosterUrl
         val uri = Uri.parse("https://animex.one$url")
 
@@ -585,7 +654,11 @@ class Animex : Source() {
                 else -> ""
             }
 
-        val resolver = resolvers[providerId] ?: NeroResolver
+        val resolver = resolvers[providerId] ?: object : BaseAnmxResolver() {
+            override val id = providerId
+            override val displayName = providerId.uppercase()
+        }
+        val watchPath = uri.encodedPath ?: ""
 
         // Concurrently fetch Sub and Dub streams together
         val videoDeferreds = types.map { type ->
@@ -600,6 +673,7 @@ class Animex : Source() {
                         baseHeaders = headers,
                         proxy = proxy,
                         json = json,
+                        watchPath = watchPath,
                     )
                 } catch (_: Exception) {
                     emptyList()
@@ -625,6 +699,19 @@ class Animex : Source() {
         )
     }
 
+    // ============================== SEEK PREVIEWS ==============================
+
+    override suspend fun fetchVideoThumbnails(video: Video): VideoThumbnails? {
+        val internal = video.internalData
+        if (!internal.startsWith(THUMBNAILS_PREFIX)) return null
+        val vttUrl = internal.removePrefix(THUMBNAILS_PREFIX).toHttpUrlOrNull() ?: return null
+        val vttHeaders = (video.headers ?: headers).newBuilder()
+            .removeAll("Origin")
+            .set("Accept", "*/*")
+            .build()
+        return client.get(vttUrl, vttHeaders).use { VideoThumbnails.fromVtt(it) }
+    }
+
     // ============================== FILTERS & PREFERENCES ==============================
 
     override fun getFilterList() = getAnimexFilterList()
@@ -633,8 +720,8 @@ class Animex : Source() {
         ListPreference(screen.context).apply {
             key = "pref_preferred_server"
             title = "Preferred Server"
-            entries = arrayOf("Nero", "Yuki", "Zuna", "Loli", "Zoro (Vidcloud)", "Koto", "Sora")
-            entryValues = arrayOf("nero", "yuki", "zuna", "loli", "vidcloud", "koto", "sora")
+            entries = arrayOf("Nero", "Yuki", "Zuna", "Loli", "Zen", "Zoro (Vidcloud)", "Koto", "Sora")
+            entryValues = arrayOf("nero", "yuki", "zuna", "loli", "zen", "vidcloud", "koto", "sora")
             setDefaultValue("nero")
             summary = "%s"
         }.also { screen.addPreference(it) }
@@ -660,9 +747,13 @@ class Animex : Source() {
         MultiSelectListPreference(screen.context).apply {
             key = "pref_disabled_servers"
             title = "Disable Servers"
-            entries = arrayOf("Nero", "Yuki", "Zuna", "Loli", "Zoro (Vidcloud)", "Koto", "Sora")
-            entryValues = arrayOf("nero", "yuki", "zuna", "loli", "vidcloud", "koto", "sora")
+            entries = arrayOf("Nero", "Yuki", "Zuna", "Loli", "Zen", "Zoro (Vidcloud)", "Koto", "Sora")
+            entryValues = arrayOf("nero", "yuki", "zuna", "loli", "zen", "vidcloud", "koto", "sora")
             setDefaultValue(emptySet<String>())
         }.also { screen.addPreference(it) }
+    }
+
+    companion object {
+        const val THUMBNAILS_PREFIX = "thumbnails:"
     }
 }

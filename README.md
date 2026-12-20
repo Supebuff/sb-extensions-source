@@ -20,19 +20,21 @@ This repository contains the source code for various anime extensions.
 
 ## 🚀 How to Add the Repository
 
-### Option 1: Automatic
-在已安裝 **AniZen 0.5.220** 的 Android 手機點擊上方 **Click here to install repo**，允許瀏覽器開啟 AniZen，再確認加入 **Supebuff Extensions**。回到套件列表重新整理，即可安裝木瓜／X1hub；之後可在 App 內檢查更新。
+### Animiru／Animetail：手動加入套件庫
 
-Automatic 會帶入套件庫網址，仍需在 App 確認並選擇要安裝的套件。若瀏覽器未開啟 App，請使用下方 Manual Link。從本 fork 固定簽名 APK 更新可保留既有安裝；較早使用其他簽名的 APK 仍有一次性簽名轉換限制，見 [CI 說明](docs/CI.md#one-time-fixed-signing-setup)。
-
-### Option 2: Manual Link
-Copy and paste the repository URL into your app's extension settings:
+在 Android App 的擴充套件設定中，新增以下套件庫網址：
 
 ```text
 https://raw.githubusercontent.com/Supebuff/sb-extensions-source/repo/index.min.json
 ```
 
-### Option 3: Direct APK Download
+重新整理套件列表，再選擇木瓜或 X1hub。從本 fork 的固定簽名 APK 更新可保留既有安裝；較早使用其他簽名的 APK 仍有一次性簽名轉換限制，見 [CI 說明](docs/CI.md#one-time-fixed-signing-setup)。
+
+### AniZen：舊版安裝入口
+
+上方的自動加入按鈕使用 AniZen 專用連結，不適用於 Animiru／Animetail。AniZen 仍可使用同一個手動套件庫網址。
+
+### 直接下載 APK
 需要直接安裝 APK 時，可從本倉庫 [`repo` 分支的 apk 目錄](https://github.com/Supebuff/sb-extensions-source/tree/repo/apk)下載。該分支只發布驗證成功的固定簽名 Release APK，無須下載 Actions 壓縮檔；套件版本遞增且 CI 發布成功後，索引會自動更新。
 
 ---

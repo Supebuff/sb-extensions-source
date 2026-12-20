@@ -35,11 +35,14 @@ class GotakuSync(
 
     @Volatile private var currentPageUrl: String? = null
 
-    private fun isTrustedPageUrl(url: String?): Boolean = !url.isNullOrEmpty() && try {
-        val parsed = url.toHttpUrl()
-        parsed.scheme == "https" && parsed.host == trustedHost
-    } catch (_: Exception) {
-        false
+    private fun isTrustedPageUrl(url: String?): Boolean {
+        return !url.isNullOrEmpty() && try {
+            val parsed = url.toHttpUrl()
+            parsed.scheme == "https" && parsed.host == trustedHost
+        } catch (_: Exception) {
+            false
+        }
+        // Require https and the exact host.
     }
 
     private val trustedHost: String by lazy {
@@ -61,7 +64,6 @@ class GotakuSync(
             other as GotakuCredentials
             return version == other.version && seed.contentEquals(other.seed) && info == other.info
         }
-
         override fun hashCode(): Int {
             var result = version.hashCode()
             result = 31 * result + seed.contentHashCode()
@@ -100,6 +102,13 @@ class GotakuSync(
         }
     }
 
+    /**
+     * @param force Run a WebView capture even when stored credentials exist.
+     * @param replaceStored Promote policy for the capture: true when the stored
+     *   credentials were just proven broken (failure-triggered resync) — the
+     *   fresh capture always wins; false for proactive refreshes, where a lower
+     *   captured build must not replace newer stored credentials.
+     */
     fun sync(force: Boolean = false, replaceStored: Boolean = force): GotakuCredentials? {
         if (!force) {
             readStoredCredentials()?.let { return it }
@@ -135,6 +144,7 @@ class GotakuSync(
 
         val captureLock = Any()
 
+        /** Keeps the GREATEST version seen — never the first-seen. */
         fun acceptVersion(ver: String) {
             val candidate = ver.trim().toIntOrNull() ?: return
             synchronized(captureLock) {
@@ -244,7 +254,8 @@ class GotakuSync(
                             }
                         }
 
-                        override fun shouldOverrideUrlLoading(v: WebView?, request: WebResourceRequest?): Boolean = !isTrustedPageUrl(request?.url?.toString())
+                        override fun shouldOverrideUrlLoading(v: WebView?, request: WebResourceRequest?): Boolean = // true = WebView must not load it. Only same-origin
+                            !isTrustedPageUrl(request?.url?.toString())
 
                         @Deprecated("Deprecated in Java")
                         override fun shouldOverrideUrlLoading(v: WebView?, url: String?): Boolean = !isTrustedPageUrl(url)
@@ -296,6 +307,7 @@ class GotakuSync(
 
             captureLatch.await(TIMEOUT_SEC, TimeUnit.SECONDS)
 
+            // Read the final capture state under the same lock the callbacks use
             val seed: ByteArray?
             val version: String?
             val info: String
@@ -332,6 +344,14 @@ class GotakuSync(
         }
     }
 
+    /**
+     * Cryptographic self-check of freshly captured credentials — the only
+     * values that can be persisted are ones that actually decrypt the live
+     * site. The site version-tags only its API endpoints (auth/me, episode
+     * lists, episode details, embeds), and `/api/v1/auth/me` is callable with
+     * just the version, so a captured (version, seed, info) triple must
+     * decrypt that envelope or the capture is rejected.
+     */
     private fun verifyCredentials(creds: GotakuCredentials): Boolean {
         val request = Request.Builder()
             .url("$baseUrl/api/v1/auth/me?k=${creds.version}")
@@ -362,6 +382,15 @@ class GotakuSync(
         }
     }
 
+    /**
+     * A fresh capture from the live site replaces stored credentials when:
+     *  - there was nothing stored, or
+     *  - [replaceAny] — the stored set was just proven broken (426 / decrypt
+     *    failure), so the bytes the site is serving right now are the only
+     *    truth, even if the stored version number is "newer", or
+     *  - the captured build is newer than the stored one, or
+     *  - the builds are equal but the captured seed differs.
+     */
     private fun promoteCapture(creds: GotakuCredentials, replaceAny: Boolean): GotakuCredentials {
         val stored = readStoredCredentials()
         val better = replaceAny ||
